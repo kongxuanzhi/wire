@@ -1,0 +1,25 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(flutter --version)",
+      "Bash(python3 -c \"import qrcode; print\\('qrcode ok'\\)\")",
+      "Bash(python3 -c \"import Crypto; print\\('pycryptodome ok'\\)\")",
+      "Bash(python3 -m pip install qrcode pycryptodome)",
+      "Read(//dev/**)",
+      "Bash(python3 -c ' *)",
+      "Bash(flutter create *)",
+      "Bash(flutter analyze *)",
+      "Bash(sed -i '' 's/\\(_, __\\)/\\(_, _\\)/g' lib/main.dart)",
+      "Bash(rm -f test/widget_test.dart)",
+      "Bash(flutter test *)",
+      "Bash(tee /tmp/iosbuild.log)",
+      "Bash(tee /tmp/iosbuild2.log)",
+      "Bash(tee /tmp/iosdevbuild.log)",
+      "Bash(open /Users/faiyer/workspace/wirelesstrans/receiver/ios/Runner.xcworkspace)",
+      "Bash(dart /tmp/streamtest.dart)",
+      "Bash(dart /tmp/streamtest2.dart)",
+      "Bash(echo \"EXIT=$?\")",
+      "Bash(echo \"INSTALL_EXIT=$?\")"
+    ]
+  }
+}

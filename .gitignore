@@ -1,0 +1,40 @@
+# ===== 顶层构建产物 =====
+/build/
+build/
+
+# ===== Flutter / Dart（receiver/ 另有自带 .gitignore，这里兜底）=====
+**/.dart_tool/
+**/.flutter-plugins
+**/.flutter-plugins-dependencies
+**/.packages
+**/generated_plugin_registrant.*
+**/pubspec.lock
+
+# iOS 原生依赖与产物（体积大，不入库）
+**/ios/Pods/
+**/ios/.symlinks/
+**/ios/Flutter/Flutter.framework
+**/ios/Flutter/Flutter.podspec
+**/ios/Flutter/ephemeral/
+**/ios/Runner/GeneratedPluginRegistrant.*
+**/*.xcworkspace/xcuserdata/
+**/*.xcodeproj/xcuserdata/
+**/DerivedData/
+
+# Android
+**/android/.gradle/
+**/android/local.properties
+**/**/GeneratedPluginRegistrant.java
+
+# ===== Python =====
+__pycache__/
+*.py[cod]
+sender/wheels/
+
+# 大体积测试数据（可由脚本重新生成）
+sender/bigtest/
+
+# ===== 通用 =====
+.DS_Store
+*.log
+/tmp/
