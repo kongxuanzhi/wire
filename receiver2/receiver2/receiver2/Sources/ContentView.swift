@@ -56,12 +56,29 @@ struct ContentView: View {
                     }
                 }.tint(.green)
                 HStack {
-                    Label("\(vm.rateKBs.formatted(.number.precision(.fractionLength(1)))) KB/s", systemImage: "arrow.down")
-                    Spacer(); Label("\(Int(vm.elapsed))s", systemImage: "clock")
-                    Spacer(); Label("\(vm.frameCount) 帧", systemImage: "qrcode")
+                    Label("\(vm.instantKBs.formatted(.number.precision(.fractionLength(1)))) KB/s 瞬时", systemImage: "bolt.fill")
+                        .foregroundStyle(.yellow)
+                    Spacer()
+                    Label("\(vm.rateKBs.formatted(.number.precision(.fractionLength(1)))) KB/s 均", systemImage: "arrow.down")
+                    // Spacer(); Label("\(Int(vm.elapsed))s", systemImage: "clock")
+                    // Spacer(); Label("\(vm.frameCount) 帧", systemImage: "qrcode")
                 }.font(.subheadline).foregroundStyle(.secondary)
             } else {
                 Text("对准发送端屏幕上的二维码…").font(.title3).foregroundStyle(.secondary).padding(.vertical, 20)
+            }
+            // 缺失块提示
+            let missing = vm.store.decoder.missingIndices
+            if vm.store.k > 0 && !vm.store.isComplete && !missing.isEmpty {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("缺 \(missing.count) 块: \(missing.map(String.init).joined(separator: ","))")
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.orange)
+                    Text("发送端按 r → 输入以上数字")
+                        .font(.caption2).foregroundStyle(.secondary)
+                }
+                .padding(8)
+                .background(.orange.opacity(0.1))
+                .clipShape(RoundedRectangle(cornerRadius: 8))
             }
             if !vm.store.hint.isEmpty { Text(vm.store.hint).font(.caption).foregroundStyle(vm.store.hint.hasPrefix("完成") ? .green : .orange) }
             if vm.store.isComplete && !vm.store.restoredFiles.isEmpty {

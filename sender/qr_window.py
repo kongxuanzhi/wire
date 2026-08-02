@@ -50,7 +50,7 @@ GRID_MS      = 33      # 网格刷新间隔 ms（~30fps）
 GRID_PX      = 4       # 网格中单个 QR 的 module 像素
 
 MAGIC       = 0xA3
-SOLITON_C   = 0.5
+SOLITON_C   = 1.0  # 高 c=度1帧多→最后几块解得更快
 SOLITON_DELTA = 0.5
 LN2         = 0.6931471805599453
 
@@ -204,6 +204,8 @@ class QRSenderApp:
         self._file_hash4 = int.from_bytes(hashlib.md5(blob).digest()[:4], "big")
         self._profile_idx = DEFAULT_PROFILE
         self._tick_id = None  # after id，用于取消旧定时器
+        self._retransmit_frames = []  # 定向补传帧列表
+        self._encoder = None          # LT 编码器引用（补传用）
 
         # UI
         self.info = tk.Label(root, fg="#8cf", bg="black", font=("Menlo", 12))
@@ -212,13 +214,15 @@ class QRSenderApp:
         self.qr_label.pack(expand=True, fill="both", padx=10, pady=5)
 
         # 按键
-        root.bind("<Escape>", lambda e: root.destroy())
+        root.bind("<Escape>", lambda e: self._exit_retransmit() if self._retransmit_frames else self._safe_quit())
         root.bind("<F11>", lambda e: self._toggle_fullscreen())
-        root.bind("<q>", lambda e: root.destroy())
+        root.bind("<q>", lambda e: self._safe_quit())
         for i in range(1, len(QR_PROFILES) + 1):
             root.bind(str(i), lambda e, idx=i-1: self._switch_profile(idx))
         root.bind("<g>", lambda e: self._switch_grid())
         root.bind("<G>", lambda e: self._switch_grid())
+        root.bind("<r>", lambda e: self._start_retransmit())
+        root.bind("<R>", lambda e: self._start_retransmit())
         root.protocol("WM_DELETE_WINDOW", root.destroy)
 
         # macOS
@@ -236,6 +240,7 @@ class QRSenderApp:
 
     def _rebuild(self):
         """（重新）编码全部帧并预渲染 QR。切换档位时调用。"""
+        self._retransmit_frames = []  # 退出补传模式
         # 网格模式：固定 v10 小码，多码并排
         grid_cols = QR_COLS
         grid_rows = QR_ROWS
@@ -254,6 +259,7 @@ class QRSenderApp:
         k = max(1, (len(self._blob) + bs - 1) // bs)
         session_id = random.randint(1, 0xFFFF)
         encoder = LTEncoder(self._blob, bs, session_id)
+        self._encoder = encoder
         pool_size = max(32, int(k * POOL_FACTOR) + 16)
 
         print(f"\n--- 档位: {name} ---")
@@ -365,9 +371,66 @@ class QRSenderApp:
             self.root.after_cancel(self._tick_id)
             self._tick_id = None
         self.info.configure(text=f"切换至多码网格…")
+
+    def _exit_retransmit(self):
+        """退出定向补传模式，恢复正常轮播。"""
+        self._retransmit_frames = []
+        self.info.configure(text=f"已退出补传，恢复正常轮播")
+        print("已退出定向补传模式")
+
+    def _safe_quit(self):
+        """安全退出，避免 macOS Tkinter destroy 卡死。"""
+        sys.stdout.write("\033[?25h")  # 恢复光标
+        self.root.quit()
+        self.root.destroy()
         self.qr_label.configure(image="")
         self.root.update()
         self.root.after(10, self._rebuild)
+
+    def _start_retransmit(self):
+        """定向补传模式：输入缺失块号，只发那些块。"""
+        from tkinter import simpledialog
+        ids_str = simpledialog.askstring(
+            "定向补传", "输入缺失的块号（逗号分隔）:", parent=self.root)
+        if not ids_str:
+            return
+        try:
+            indices = sorted(set(
+                int(x.strip()) for x in ids_str.split(",") if x.strip().isdigit()
+            ))
+        except ValueError:
+            return
+        if not indices:
+            return
+
+        # 为每个缺失块生成系统帧（直接取源块，度=1）
+        self._retransmit_frames = []
+        for blk_idx in indices:
+            if blk_idx < self._k:
+                payload = self._encoder.encode(blk_idx)  # seq < k → 系统块
+                header = struct.pack(">BHIHHII",
+                    MAGIC, self._session_id, blk_idx & 0xFFFFFFFF,
+                    self._k, self._bs, len(self._blob), self._file_hash4 & 0xFFFFFFFF)
+                cipher = AES.new(KEY, AES.MODE_CBC, IV)
+                ct = cipher.encrypt(pad(header + payload, AES.block_size))
+                b64 = base64.b64encode(ct)
+                # 渲染 QR
+                from PIL import ImageTk
+                probe = qrcode.QRCode(error_correction=ECC, border=QR_BORDER, box_size=1)
+                probe.add_data(b64)
+                probe.make(fit=True)
+                img = make_qr_image(b64, probe.version, GRID_PX if self._use_grid else QR_PROFILES[self._profile_idx][3])
+                self._retransmit_frames.append(ImageTk.PhotoImage(img))
+
+        if not self._retransmit_frames:
+            return
+
+        self._retransmit_idx = 0
+        self.info.configure(
+            text=f"🎯 定向补传 {len(indices)} 个块: {indices[:10]}{'…' if len(indices) > 10 else ''}  |  对准手机  |  Esc/任意键退出补传")
+        if self._tick_id is not None:
+            self.root.after_cancel(self._tick_id)
+        self._start_ticking()
 
     # ── 显示 ──
 
@@ -380,6 +443,15 @@ class QRSenderApp:
 
     def _tick(self, _unused=0):
         if not self.root.winfo_exists(): return
+
+        # 定向补传模式
+        if self._retransmit_frames:
+            photo = self._retransmit_frames[self._retransmit_idx]
+            self._retransmit_idx = (self._retransmit_idx + 1) % len(self._retransmit_frames)
+            self.qr_label.configure(image=photo)
+            self.qr_label.image = photo
+            self._tick_id = self.root.after(self._scan_delay, lambda: self._tick(0))
+            return
 
         random.shuffle(self._order)
 

@@ -2,7 +2,7 @@ import Foundation
 
 // LT fountain decoder — matches Python qr_sender / qr_window bit-for-bit
 
-private let SOLITON_C = 0.5, SOLITON_D = 0.5, LN2 = 0.6931471805599453
+private let SOLITON_C = 1.0, SOLITON_D = 0.5, LN2 = 0.6931471805599453
 
 private func dlog(_ x: Double) -> Double {
     var e = 0.0, m = x
@@ -83,6 +83,12 @@ final class LTDecoder {
     private var cdf = [Double]()
 
     var isComplete: Bool { ready && solvedCount >= k }
+
+    /// 返回尚未解出的源块索引（用于定向补传）。
+    var missingIndices: [Int] {
+        guard ready else { return [] }
+        return (0..<k).filter { solved[$0] == nil }
+    }
 
     func addFrame(seq: UInt32, kk: Int, blen: Int, sid ss: UInt16, tlen: Int, payload: [UInt8]) -> Bool {
         if !ready || ss != sid { reset(kk, blen, ss, tlen) }
