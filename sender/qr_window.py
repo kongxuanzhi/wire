@@ -9,7 +9,7 @@ LT 喷泉码 QR 发送端 · 直接窗口显示版
 退出：Esc / Ctrl+C / 关闭窗口
 """
 
-import io, os, sys, math, random, struct, time
+import base64, io, os, sys, math, random, struct, time
 import hashlib, tarfile
 import tkinter as tk
 from tkinter import messagebox
@@ -26,7 +26,7 @@ from PIL import Image, ImageDraw
 KEY          = b"0123456789abcdef0123456789abcdef"
 IV           = b"abcdef9876543210"
 SRC_FOLDER   = os.path.join(os.path.dirname(__file__), "bigtest")
-POOL_FACTOR  = 1.5
+POOL_FACTOR  = 4.0  # 2× 系统 + 2× LT（系统快速启动 + LT 瀑布收尾）
 ECC          = ERROR_CORRECT_L
 QR_BORDER    = 1
 
@@ -36,13 +36,21 @@ QR_PROFILES = [
     ("v5  微型",     70,  33, 10),  # 37×37 ~370px, 检测 ~30fps
     ("v10 小型",    240,  33,  7),  # 57×57 ~399px
     ("v18 中型",    620,  40,  5),  # 89×89 ~445px
-    ("v27 大型",   1400,  40,  4),  # 125×125 ~500px
+    ("v27 大型",   1400, 100,  4),  # 125×125 ~500px, 100ms=10fps 匹配 ~6fps 手机
     ("v40 极限",   2800,  33,  4),  # 177×177 ~708px
 ]
-DEFAULT_PROFILE = 0  # 默认 v5 微型
+DEFAULT_PROFILE = 3  # v27 大型（125×125, chunk=1400, 3fps×1400B≈4.2KB/s，数据密度最优）
+
+# 多二维码网格模式：同时显示 QR_COLS×QR_ROWS 个小 QR（v10），手机一次采多个
+# 4×240B×10fps = 9.6 KB/s 有效带宽 ≈ 第三方项目水平
+QR_COLS      = 1       # 列数（1=单码模式，按 1-5 切档位；g=2×2 网格）
+QR_ROWS      = 1       # 行数
+GRID_CHUNK   = 240     # 网格中单个 QR 的 payload 字节（v10 档位，57×57 模块）
+GRID_MS      = 33      # 网格刷新间隔 ms（~30fps）
+GRID_PX      = 4       # 网格中单个 QR 的 module 像素
 
 MAGIC       = 0xA3
-SOLITON_C   = 0.1
+SOLITON_C   = 0.5
 SOLITON_DELTA = 0.5
 LN2         = 0.6931471805599453
 
@@ -92,7 +100,16 @@ def soliton_cdf(k):
     cdf[k - 1] = 1.0
     return cdf
 
+# 模块级 scratch 复用：避免每帧 list(range(k)) 分配 K 个 Python int
+_scratch = None
+_scratch_k = 0
+
 def frame_indices(k, cdf, sid, seq):
+    global _scratch, _scratch_k
+    if seq < k:
+        return [seq]
+    if seq < 2 * k:
+        return [seq - k]  # 第二遍系统拷贝
     rng = splitmix32(frame_seed(sid, seq))
     u = next(rng) * (2.0 ** -32)
     lo, hi = 0, k - 1
@@ -102,11 +119,17 @@ def frame_indices(k, cdf, sid, seq):
         else: lo = mid + 1
     d = min(k, lo + 1)
     if d > (k >> 3):
-        scratch = list(range(k)); out = []
+        # 大度数：部分 Fisher-Yates（复用 scratch，slice 赋值比 list(range) 快）
+        if _scratch is None or _scratch_k < k:
+            _scratch = list(range(k))
+            _scratch_k = k
+        else:
+            _scratch[:k] = range(k)
+        out = []
         for i in range(d):
             j = i + (next(rng) % (k - i))
-            scratch[i], scratch[j] = scratch[j], scratch[i]
-            out.append(scratch[i])
+            _scratch[i], _scratch[j] = _scratch[j], _scratch[i]
+            out.append(_scratch[i])
         return out
     else:
         seen = set()
@@ -133,15 +156,22 @@ class LTEncoder:
         self.total_len = len(payload)
         padded = payload + b"\x00" * (self.k * block_len - len(payload))
         self._blocks = [padded[i*block_len:(i+1)*block_len] for i in range(self.k)]
+        # 预转为 Python int，后续 XOR 在 C 层面完成，比逐字节循环快 50-100x
+        self._block_ints = [int.from_bytes(blk, 'big') for blk in self._blocks]
         self._cdf = soliton_cdf(self.k)
 
     def encode(self, seq):
+        k = self.k
+        if seq < k:
+            return self._blocks[seq]
+        if seq < 2 * k:
+            return self._blocks[seq - k]  # 第二遍系统拷贝
+        # LT 喷泉阶段：seq ≥ 2K，瀑布收尾
         indices = frame_indices(self.k, self._cdf, self.session_id, seq)
-        out = bytearray(self.block_len)
+        out_int = 0
         for idx in indices:
-            blk = self._blocks[idx]
-            for b in range(self.block_len): out[b] ^= blk[b]
-        return bytes(out)
+            out_int ^= self._block_ints[idx]
+        return out_int.to_bytes(self.block_len, 'big')
 
 # ═══════════════════════════════════════════════════════════
 # QR 渲染
@@ -187,6 +217,8 @@ class QRSenderApp:
         root.bind("<q>", lambda e: root.destroy())
         for i in range(1, len(QR_PROFILES) + 1):
             root.bind(str(i), lambda e, idx=i-1: self._switch_profile(idx))
+        root.bind("<g>", lambda e: self._switch_grid())
+        root.bind("<G>", lambda e: self._switch_grid())
         root.protocol("WM_DELETE_WINDOW", root.destroy)
 
         # macOS
@@ -204,8 +236,20 @@ class QRSenderApp:
 
     def _rebuild(self):
         """（重新）编码全部帧并预渲染 QR。切换档位时调用。"""
-        name, chunk_size, scan_delay, module_px = QR_PROFILES[self._profile_idx]
-        bs = chunk_size
+        # 网格模式：固定 v10 小码，多码并排
+        grid_cols = QR_COLS
+        grid_rows = QR_ROWS
+        grid_n = grid_cols * grid_rows
+        use_grid = grid_n > 1
+
+        if use_grid:
+            bs = GRID_CHUNK
+            scan_delay = GRID_MS
+            module_px = GRID_PX
+            name = f"{grid_cols}×{grid_rows}网格 v10"
+        else:
+            name, chunk_size, scan_delay, module_px = QR_PROFILES[self._profile_idx]
+            bs = chunk_size
 
         k = max(1, (len(self._blob) + bs - 1) // bs)
         session_id = random.randint(1, 0xFFFF)
@@ -214,7 +258,8 @@ class QRSenderApp:
 
         print(f"\n--- 档位: {name} ---")
         print(f"K={k}  blockLen={bs}  pool={pool_size}  {scan_delay}ms/帧")
-        print(f"生成 {pool_size} 个 LT 帧…")
+        if use_grid:
+            print(f"网格: {grid_cols}×{grid_rows} = {grid_n} 码/帧  ≈ {bs * grid_n}B/帧")
 
         # 生成加密帧
         raw_frames = []
@@ -225,35 +270,51 @@ class QRSenderApp:
                 k, bs, len(self._blob), self._file_hash4 & 0xFFFFFFFF)
             cipher = AES.new(KEY, AES.MODE_CBC, IV)
             ct = cipher.encrypt(pad(header + payload, AES.block_size))
-            raw_frames.append(ct)
+            raw_frames.append(base64.b64encode(ct))  # base64 → 手机端用 stringValue 直接取
 
-        # 统一 QR version
-        max_ver = 0
-        for data in raw_frames:
-            probe = qrcode.QRCode(error_correction=ECC, border=QR_BORDER, box_size=1)
-            probe.add_data(data)
-            probe.make(fit=True)
-            max_ver = max(max_ver, probe.version)
-
+        # 统一 QR version（只探首帧）
+        probe = qrcode.QRCode(error_correction=ECC, border=QR_BORDER, box_size=1)
+        probe.add_data(raw_frames[0])
+        probe.make(fit=True)
+        max_ver = probe.version
         modules = 17 + 4 * max_ver
-        img_px = (modules + 2 * QR_BORDER) * module_px
-        self.root.geometry(f"{img_px + 40}x{img_px + 70}")
+        single_px = (modules + 2 * QR_BORDER) * module_px
 
-        print(f"QR v{max_ver} {modules}×{modules}模块 {img_px}×{img_px}px  预渲染…")
+        if use_grid:
+            win_w = single_px * grid_cols + 20
+            win_h = single_px * grid_rows + 40
+            # 不超出屏幕
+            sw = self.root.winfo_screenwidth()
+            sh = self.root.winfo_screenheight()
+            if win_w > sw or win_h > sh:
+                scale = min(sw / win_w, sh / win_h)
+                win_w = int(win_w * scale)
+                win_h = int(win_h * scale)
+            self.root.geometry(f"{win_w}x{win_h}")
+        else:
+            self.root.geometry(f"{single_px + 40}x{single_px + 70}")
 
-        # 预渲染 PhotoImage
+        print(f"QR v{max_ver} {modules}×{modules}模块 {single_px}×{single_px}px  预渲染…")
+
+        # 预渲染：存 PIL Image（网格用），PhotoImage（单码用）
         from PIL import ImageTk
+        self._pil_images = []
         photos = []
         for i, data in enumerate(raw_frames):
             img = make_qr_image(data, max_ver, module_px)
-            photos.append(ImageTk.PhotoImage(img))
-            if (i + 1) % 100 == 0 or i + 1 == len(raw_frames):
-                pct = (i + 1) * 100 // len(raw_frames)
-                self.info.configure(
-                    text=f"渲染 {name} … {i+1}/{len(raw_frames)} ({pct}%)")
-                self.root.update()  # 刷新 UI，避免假死
-                print(f"  … {i+1}/{len(raw_frames)}")
+            self._pil_images.append(img)
+            if not use_grid:
+                photos.append(ImageTk.PhotoImage(img))
 
+        if use_grid:
+            self._qr_w, self._qr_h = single_px, single_px
+            # 预建空白底图模板
+            self._grid_bg = Image.new('RGB', (single_px * grid_cols, single_px * grid_rows), 'white')
+
+        self._use_grid = use_grid
+        self._grid_cols = grid_cols
+        self._grid_rows = grid_rows
+        self._grid_n = grid_n
         self._name = name
         self._scan_delay = scan_delay
         self._session_id = session_id
@@ -263,12 +324,11 @@ class QRSenderApp:
         self._max_ver = max_ver
         self._pool_size = pool_size
         self._photos = photos
-        self._order = list(range(len(photos)))
+        self._order = list(range(pool_size))
         self._shown = 0
 
-        # 预估
-        est = k * 1.15 / (1000.0 / scan_delay)
-        print(f"30fps 手机检测 ≈ {est:.0f}s 收齐  |  Esc=退出  1-{len(QR_PROFILES)}=切换档位")
+        est = k * 1.15 / (1000.0 / scan_delay) / (grid_n if use_grid else 1)
+        print(f"30fps 手机检测 ≈ {est:.0f}s 收齐  |  Esc=退出  1-{len(QR_PROFILES)}=切单码档位")
         self._start_ticking()
 
     def _start_ticking(self):
@@ -279,13 +339,32 @@ class QRSenderApp:
     # ── 档位切换 ──
 
     def _switch_profile(self, idx):
-        if idx == self._profile_idx: return
+        # 单码档位：关闭网格模式
+        global QR_COLS, QR_ROWS
+        QR_COLS = 1
+        QR_ROWS = 1
+        if idx == self._profile_idx and not self._use_grid:
+            return
         self._profile_idx = idx
-        # 先停旧定时器，更新 UI 提示，再用 after 延迟执行重构建
         if self._tick_id is not None:
             self.root.after_cancel(self._tick_id)
             self._tick_id = None
         self.info.configure(text=f"切换档位中… 请稍候")
+        self.qr_label.configure(image="")
+        self.root.update()
+        self.root.after(10, self._rebuild)
+
+    def _switch_grid(self):
+        """切换到多码网格模式。"""
+        global QR_COLS, QR_ROWS
+        if QR_COLS > 1 and QR_ROWS > 1 and self._use_grid:
+            return  # 已经在网格模式
+        QR_COLS = 2
+        QR_ROWS = 2
+        if self._tick_id is not None:
+            self.root.after_cancel(self._tick_id)
+            self._tick_id = None
+        self.info.configure(text=f"切换至多码网格…")
         self.qr_label.configure(image="")
         self.root.update()
         self.root.after(10, self._rebuild)
@@ -303,19 +382,34 @@ class QRSenderApp:
         if not self.root.winfo_exists(): return
 
         random.shuffle(self._order)
-        idx = self._order[0]
-        self._shown += 1
 
-        self.qr_label.configure(image=self._photos[idx])
-        self.qr_label.image = self._photos[idx]
+        if self._use_grid:
+            # 网格模式：取 N 帧拼成一张图
+            from PIL import ImageTk
+            tiled = self._grid_bg.copy()
+            for i in range(self._grid_n):
+                idx = self._order[i % self._pool_size]
+                r, c = divmod(i, self._grid_cols)
+                tiled.paste(self._pil_images[idx],
+                            (c * self._qr_w, r * self._qr_h))
+            photo = ImageTk.PhotoImage(tiled)
+            self.qr_label.configure(image=photo)
+            self.qr_label.image = photo
+            self._shown += self._grid_n
+        else:
+            idx = self._order[0]
+            self._shown += 1
+            self.qr_label.configure(image=self._photos[idx])
+            self.qr_label.image = self._photos[idx]
 
         profiles_str = "  ".join(
             f"[{i+1}]{QR_PROFILES[i][0]}" if i != self._profile_idx
             else f"▶{QR_PROFILES[i][0]}◀"
             for i in range(len(QR_PROFILES))
         )
+        grid_str = f" {self._grid_cols}×{self._grid_rows}码" if self._use_grid else ""
         self.info.configure(
-            text=f"#{self._shown}  {self._name}  K={self._k}  "
+            text=f"#{self._shown}{grid_str}  {self._name}  K={self._k}  "
                  f"{self._pool_size}帧  v{self._max_ver}  "
                  f"session:0x{self._session_id:04X}  MD5:{self._full_md5[:8]}…  "
                  f"|  {profiles_str}"

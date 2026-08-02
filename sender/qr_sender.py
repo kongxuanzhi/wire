@@ -63,7 +63,7 @@ SCAN_DELAY = 0.10
 
 # LT 喷泉码符号池倍数：轮播池 ≈ K × POOL_FACTOR。
 # LT 码解码开销仅 ~K×1.15 帧（远优于旧均匀码的 ~K），故池可更小。
-POOL_FACTOR = 1.5
+POOL_FACTOR = 2.2  # 每个源块系统阶段×2 + 20% LT 冗余
 
 # 二维码纠错级别。喷泉码已处理帧丢失，终端建议 L 或 M。
 # L=7%  ECC 冗余最少、码容量最大；M=15% 抗终端字符残缺更好。
@@ -74,7 +74,7 @@ QR_BORDER = 2
 # ============================================================
 # LT 码参数（鲁棒孤子分布，与 decimen 对齐）
 # ============================================================
-SOLITON_C = 0.1
+SOLITON_C = 0.5
 SOLITON_DELTA = 0.5
 LN2 = 0.6931471805599453
 
@@ -157,8 +157,21 @@ def soliton_cdf(k: int) -> list:
     return cdf
 
 
+# 模块级 scratch 复用：避免每帧 list(range(k)) 分配 K 个 Python int
+_scratch = None
+_scratch_k = 0
+
 def frame_indices(k: int, cdf: list, session_id: int, seq: int) -> list:
-    """返回该帧参与异或的源块索引列表（长度为度数 d）。"""
+    """返回该帧参与异或的源块索引列表（长度为度数 d）。
+    seq < 2K: 系统阶段（每块发两遍）。"""
+    global _scratch, _scratch_k
+
+    # 系统阶段：seq < K → 块=seq；K ≤ seq < 2K → 块=seq-K（重复）
+    if seq < k:
+        return [seq]
+    if seq < 2 * k:
+        return [seq - k]
+
     rng = splitmix32(frame_seed(session_id, seq))
 
     # 逆 CDF 采样度数 d
@@ -174,13 +187,17 @@ def frame_indices(k: int, cdf: list, session_id: int, seq: int) -> list:
 
     # 选出 d 个不重复的源块索引
     if d > (k >> 3):
-        # 大度数：部分 Fisher-Yates
-        scratch = list(range(k))
+        # 大度数：部分 Fisher-Yates（复用 scratch，slice 赋值比 list(range) 快）
+        if _scratch is None or _scratch_k < k:
+            _scratch = list(range(k))
+            _scratch_k = k
+        else:
+            _scratch[:k] = range(k)  # 复用 list，只重置 k 个 int
         out = []
         for i in range(d):
             j = i + (next(rng) % (k - i))
-            scratch[i], scratch[j] = scratch[j], scratch[i]
-            out.append(scratch[i])
+            _scratch[i], _scratch[j] = _scratch[j], _scratch[i]
+            out.append(_scratch[i])
         return out
     else:
         # 小度数：拒绝采样
@@ -232,15 +249,23 @@ class LTEncoder:
         # 预计算 CDF（只依赖 k）
         self._cdf = soliton_cdf(self.k)
 
+        # 预转为 Python int，后续 XOR 在 C 层面完成，比逐字节循环快 50-100x
+        self._block_ints = [int.from_bytes(blk, 'big') for blk in self._blocks]
+
     def encode(self, seq: int) -> bytes:
-        """生成 seq 对应的编码符号（block_len 字节）。"""
+        """生成 seq 对应的编码符号。
+        seq < 2K: 系统阶段（每源块发两遍，抗丢包）
+        seq ≥ 2K: LT 喷泉编码补冗余。"""
+        k = self.k
+        if seq < k:
+            return self._blocks[seq]
+        if seq < 2 * k:
+            return self._blocks[seq - k]  # 系统重复
         indices = frame_indices(self.k, self._cdf, self.session_id, seq)
-        out = bytearray(self.block_len)
+        out_int = 0
         for idx in indices:
-            blk = self._blocks[idx]
-            for b in range(self.block_len):
-                out[b] ^= blk[b]
-        return bytes(out)
+            out_int ^= self._block_ints[idx]
+        return out_int.to_bytes(self.block_len, 'big')
 
 
 # ============================================================
@@ -347,14 +372,14 @@ def main():
     for seq in range(pool_size):
         ct = make_lt_frame(encoder, seq, file_hash4)
         qr_bytes_list.append(ct)
+        if (seq + 1) % 1000 == 0 or seq + 1 == pool_size:
+            print(f"      生成帧 ... {seq + 1}/{pool_size}")
 
-    # 探测统一 QR version
-    max_ver = 0
-    for b in qr_bytes_list:
-        probe = qrcode.QRCode(error_correction=ERROR_CORRECT, border=QR_BORDER, box_size=1)
-        probe.add_data(b)
-        probe.make(fit=True)
-        max_ver = max(max_ver, probe.version)
+    # 探测统一 QR version（所有帧数据长度相同 → 只探首帧）
+    probe = qrcode.QRCode(error_correction=ERROR_CORRECT, border=QR_BORDER, box_size=1)
+    probe.add_data(qr_bytes_list[0])
+    probe.make(fit=True)
+    max_ver = probe.version
 
     # 预渲染全部 ASCII QR（最耗时步骤）
     print(f"      正在预渲染 {len(qr_bytes_list)} 帧 ASCII QR (Version {max_ver})...")

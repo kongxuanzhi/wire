@@ -12,7 +12,7 @@ import 'dart:typed_data';
 // ============================================================
 
 const double _ln2 = 0.6931471805599453;
-const double _solitonC = 0.1;
+const double _solitonC = 0.5;
 const double _solitonDelta = 0.5;
 
 /// 确定性自然对数。范围归约 + atanh 级数，避免各语言 Math.log 的 ulp 差异。
@@ -100,6 +100,10 @@ Float64List solitonCdf(int k) {
 
 /// 返回该帧参与异或的源块索引列表。
 List<int> frameIndices(int k, Float64List cdf, int sessionId, int seq) {
+  // 系统阶段：seq < K → 块=seq；K ≤ seq < 2K → 块=seq-K（每块发两遍）
+  if (seq < k) return [seq];
+  if (seq < 2 * k) return [seq - k];
+
   final rng = SplitMix32(frameSeed(sessionId, seq));
 
   // 逆 CDF 采样度数 d：rng.next() * 2^-32
@@ -288,7 +292,21 @@ class LTDecoder {
   }
 
   void _xorInto(Uint8List a, Uint8List b) {
-    for (int i = 0; i < a.length; i++) {
+    final len = a.length;
+    var i = 0;
+    // Process 4 bytes at a time via Int32 view (Dart int ^ is C-level fast)
+    // Note: Int32List.view uses byteOffset + element count, so words = len~/4 elements
+    if (len >= 4) {
+      final words = len >> 2;
+      final a32 = Int32List.view(a.buffer, a.offsetInBytes, words);
+      final b32 = Int32List.view(b.buffer, b.offsetInBytes, words);
+      for (var w = 0; w < words; w++) {
+        a32[w] ^= b32[w];
+      }
+      i = words << 2;
+    }
+    // Tail bytes (0-3)
+    for (; i < len; i++) {
       a[i] ^= b[i];
     }
   }

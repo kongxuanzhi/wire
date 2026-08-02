@@ -77,6 +77,12 @@ class ReceiverStore {
   late File _symbolsFile;
   IOSink? _symSink;
 
+  /// 内存缓冲区：避免扫描热路径同步写磁盘导致卡顿。
+  /// 每帧 rank 提升时先写入此缓冲区，定期或结束时 flush 到磁盘。
+  final List<int> _memBuf = [];
+  int _memBufFrames = 0;
+  static const int _flushIntervalFrames = 200; // 每 200 帧 flush 一次
+
   Directory get restoredDir => Directory('${_root.path}/restored');
   File get restoredZip => File('${_root.path}/restored.zip');
 
@@ -143,6 +149,8 @@ class ReceiverStore {
 
   Future<void> _clearCache() async {
     decoder.reset();
+    _memBuf.clear();
+    _memBufFrames = 0;
     try { await _metaFile.delete(); } catch (_) {}
     try { await _symbolsFile.delete(); } catch (_) {}
     await _symSink?.close();
@@ -150,10 +158,9 @@ class ReceiverStore {
   }
 
   /// 收到一个符号，喂入解码器。返回是否推进了秩（即新信息）。
-  /// 推进秩的符号会持久化，供续传重放。
+  /// 推进秩的符号先写入内存缓冲区，定期 flush 到磁盘，避免热路径同步 I/O 卡顿。
   Future<bool> addPayload(Payload p) async {
     final firstTime = !decoder.ready;
-    // 判断秩是否提升：记录当前 solved 数，喂入后再比较
     final before = decoder.solvedCount;
     decoder.addFrame(p.seq, p.k, p.blockLen, p.sessionId, p.totalLen, p.data);
     final increased = decoder.solvedCount > before || firstTime;
@@ -168,21 +175,37 @@ class ReceiverStore {
     }
 
     if (increased || (firstTime && decoder.solvedCount > 0)) {
-      _symSink ??= _symbolsFile.openWrite(mode: FileMode.append);
+      // 写入内存缓冲区（无 I/O）
       final head = ByteData(14)
         ..setUint16(0, p.sessionId, Endian.big)
         ..setUint32(2, p.seq, Endian.big)
         ..setUint16(6, p.k, Endian.big)
         ..setUint16(8, p.blockLen, Endian.big)
         ..setUint32(10, p.totalLen, Endian.big);
-      _symSink!.add(head.buffer.asUint8List());
-      _symSink!.add(p.data);
+      _memBuf.addAll(head.buffer.asUint8List());
+      _memBuf.addAll(p.data);
+      _memBufFrames++;
+
+      // 积攒到阈值才 flush 磁盘（异步，不阻塞扫描）
+      if (_memBufFrames >= _flushIntervalFrames) {
+        await _flushMemBuf();
+      }
     }
     return increased;
   }
 
+  /// 将内存缓冲区的帧写入磁盘（异步，可安全 await）。
+  Future<void> _flushMemBuf() async {
+    if (_memBuf.isEmpty) return;
+    _symSink ??= _symbolsFile.openWrite(mode: FileMode.append);
+    _symSink!.add(_memBuf);
+    _memBuf.clear();
+    _memBufFrames = 0;
+  }
+
   /// 秩满后求解 → 解压 → 写入 restored/。返回 (是否成功, 文件表)。
   Future<({bool ok, Map<String, Uint8List> files})> finalizeAndExtract() async {
+    await _flushMemBuf();
     await _symSink?.flush();
     try {
       final bytes = decoder.assemble();

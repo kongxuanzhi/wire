@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
@@ -342,7 +343,7 @@ enum _ScanMode { live, burst }
 
 class _ScanPageState extends State<ScanPage> {
   final MobileScannerController _controller = MobileScannerController(
-    detectionSpeed: DetectionSpeed.normal,
+    detectionSpeed: DetectionSpeed.noDuplicates,
     formats: const [BarcodeFormat.qrCode],
   );
 
@@ -356,6 +357,8 @@ class _ScanPageState extends State<ScanPage> {
   DateTime? _firstFrameAt;
   double _rateKBs = 0;
   double _elapsedSec = 0;
+  final List<Uint8List> _liveQueue = [];
+  bool _liveDraining = false;
 
   // ── 连拍模式状态 ──
   _ScanMode _mode = _ScanMode.live;
@@ -376,12 +379,12 @@ class _ScanPageState extends State<ScanPage> {
   }
 
   // ═══════════════════════════════════════════════════════════
-  // 统一检测入口（回调引用不变，内部按模式分发）
+  // 统一检测入口（非 async，快速入队后由异步循环处理）
   // ═══════════════════════════════════════════════════════════
 
-  Future<void> _onDetect(BarcodeCapture cap) async {
+  void _onDetect(BarcodeCapture cap) {
     if (_mode == _ScanMode.live) {
-      await _liveDetect(cap);
+      _liveDetect(cap);
     } else {
       _burstDetect(cap);
     }
@@ -398,20 +401,35 @@ class _ScanPageState extends State<ScanPage> {
     _rateKBs = _elapsedSec > 0.1 ? (gb / 1024.0) / _elapsedSec : 0;
   }
 
-  Future<void> _liveDetect(BarcodeCapture cap) async {
-    if (_busy) return;
-    var changed = false;
+  void _liveDetect(BarcodeCapture cap) {
     for (final bc in cap.barcodes) {
       final raw = _extractBytes(bc);
-      if (raw == null) continue;
+      if (raw != null) _liveQueue.add(raw);
+    }
+    if (!_liveDraining && _liveQueue.isNotEmpty) {
+      _liveDraining = true;
+      Future(_drainLiveQueue);
+    }
+  }
 
+  Future<void> _drainLiveQueue() async {
+    var changed = false;
+    // 快速处理队列中所有帧（无 I/O 阻塞，每帧 <1ms，不阻塞检测回调）
+    while (_liveQueue.isNotEmpty && mounted) {
+      final raw = _liveQueue.removeAt(0);
       Uint8List frame;
-      try { frame = CryptoService.decryptFrame(raw, widget.keyStr, widget.ivStr); }
-      catch (_) { continue; }
+      try {
+        frame = CryptoService.decryptFrame(raw, widget.keyStr, widget.ivStr);
+      } catch (_) {
+        continue;
+      }
 
       Payload p;
-      try { p = Payload.fromFrame(frame); }
-      catch (_) { continue; }
+      try {
+        p = Payload.fromFrame(frame);
+      } catch (_) {
+        continue;
+      }
 
       if (_liveSeen.contains(p.seq)) continue;
       _liveSeen.add(p.seq);
@@ -419,9 +437,17 @@ class _ScanPageState extends State<ScanPage> {
       _liveSymbols++;
       await store.addPayload(p);
       _liveUpdateStats();
-
       changed = true;
-      if (store.isComplete) { await _finish(); return; }
+      if (store.isComplete) {
+        _liveDraining = false;
+        await _finish();
+        return;
+      }
+    }
+    _liveDraining = false;
+    if (_liveQueue.isNotEmpty && mounted) {
+      _liveDraining = true;
+      Future(_drainLiveQueue);
     }
     if (changed && mounted) setState(() {});
   }
@@ -465,12 +491,8 @@ class _ScanPageState extends State<ScanPage> {
     if (mounted) setState(() {});
   }
 
-  String _quickHash(Uint8List d) {
-    final n = d.length < 32 ? d.length : 32;
-    final sb = StringBuffer();
-    for (var i = 0; i < n; i++) sb.write(d[i].toRadixString(16).padLeft(2, '0'));
-    return sb.toString();
-  }
+  String _quickHash(Uint8List d) =>
+      base64Encode(d.length <= 16 ? d : Uint8List.sublistView(d, 0, 16));
 
   void _startRecording() {
     setState(() {
@@ -597,6 +619,8 @@ class _ScanPageState extends State<ScanPage> {
                   _liveSeen.clear();
                   _liveSymbols = 0;
                   _firstFrameAt = null;
+                  _liveQueue.clear();
+                  _liveDraining = false;
                 }
               });
             },
@@ -608,7 +632,7 @@ class _ScanPageState extends State<ScanPage> {
         children: [
           // ── 摄像头预览 ──
           SizedBox(
-            height: 240,
+            height: 320,
             width: double.infinity,
             child: Stack(
               fit: StackFit.expand,
@@ -619,15 +643,6 @@ class _ScanPageState extends State<ScanPage> {
                   errorBuilder: (context, error, child) => Center(
                     child: Text('相机不可用：${error.errorCode}',
                         style: const TextStyle(fontSize: 12)),
-                  ),
-                ),
-                Center(
-                  child: Container(
-                    width: 180, height: 180,
-                    decoration: BoxDecoration(
-                      border: Border.all(color: Colors.tealAccent, width: 2),
-                      borderRadius: BorderRadius.circular(10),
-                    ),
                   ),
                 ),
                 // 右上角状态
@@ -688,7 +703,9 @@ class _ScanPageState extends State<ScanPage> {
         const SizedBox(height: 16),
         if (k > 0) ...[
           Text(
-            '${_rateKBs.toStringAsFixed(1)} KB/s  ·  ${_elapsedSec.toStringAsFixed(0)}s  ·  $_liveSymbols 帧',
+            '${(_liveSymbols / (_elapsedSec > 0.5 ? _elapsedSec : 1)).toStringAsFixed(0)} 帧/秒  ·  '
+            '${_rateKBs.toStringAsFixed(1)} KB/s  ·  '
+            '${_elapsedSec.toStringAsFixed(0)}s  ·  $_liveSymbols 帧',
             textAlign: TextAlign.center,
             style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w600, color: Colors.tealAccent),
           ),
