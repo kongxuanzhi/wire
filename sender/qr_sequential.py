@@ -39,7 +39,7 @@ QR_PROFILES = [
     ("v27 大型",   1400,  80,  4),
     ("v40 极限",   2800,  33,  4),
 ]
-DEFAULT_PROFILE = 2  # v18
+DEFAULT_PROFILE = 3  # v27 (1400B, K≈500)
 
 # ═══════════════════════════════════════════════════════════
 # 工具函数
@@ -80,7 +80,7 @@ class SeqSender:
         self._retransmit = []     # 补传块号列表
         self._retransmit_photos = []  # 补传 QR 图
         self._rtx_idx = 0
-        self._shuffle = True      # 随机轮播 / 顺序轮播
+        self._shuffle = False     # 顺序轮播（s 键切换随机）
 
         # UI
         self.info = tk.Label(root, fg="#8cf", bg="black", font=("Menlo", 12))
@@ -185,33 +185,52 @@ class SeqSender:
     # ── 定向补传 ──
 
     def _start_retransmit(self):
-        ids_str = simpledialog.askstring("定向补传", "输入缺失块号（逗号分隔）:", parent=self.root)
+        ids_str = simpledialog.askstring(
+            "定向补传",
+            "单个数字=从此开始到末尾\n逗号分隔=指定块号列表\n例如: 450  或  42,128,301",
+            parent=self.root)
         if not ids_str: return
-        try:
-            idxs = sorted(set(int(x.strip()) for x in ids_str.split(",") if x.strip().isdigit()))
-        except ValueError: return
+
+        s = ids_str.strip()
+        if "," in s:
+            try:
+                idxs = sorted(set(int(x.strip()) for x in s.split(",") if x.strip().isdigit()))
+            except ValueError: return
+        elif s.isdigit():
+            idxs = list(range(int(s), self._k))
+        else:
+            return
+        idxs = [i for i in idxs if i < self._k]
         if not idxs: return
 
-        # 为每个缺失块生成 QR
+        self.info.configure(text=f"生成 {len(idxs)} 个补传 QR…")
+        self.root.update()  # 刷新 UI
+        # 用 after 异步生成，避免卡死
+        self.root.after(10, lambda: self._gen_retransmit(idxs))
+
+    def _gen_retransmit(self, idxs):
         px = QR_PROFILES[self._profile_idx][3]
-        self._retransmit_photos = []
-        for blk in idxs:
-            if blk >= self._k: continue
+        photos = []
+        for i, blk in enumerate(idxs):
             header = struct.pack(">BHIHHII",
                 MAGIC, self._session_id, blk & 0xFFFFFFFF,
                 self._k, self._bs, len(self._blob), self._hash4 & 0xFFFFFFFF)
-            bs_bytes = padded_block = self._get_block(blk)
+            bs_bytes = self._get_block(blk)
             cipher = AES.new(KEY, AES.MODE_CBC, IV)
             ct = cipher.encrypt(pad(header + bs_bytes, AES.block_size))
             b64 = base64.b64encode(ct)
             probe = qrcode.QRCode(error_correction=ECC, border=QR_BORDER, box_size=1)
             probe.add_data(b64); probe.make(fit=True)
             img = make_qr_image(b64, probe.version, px)
-            self._retransmit_photos.append(ImageTk.PhotoImage(img))
+            photos.append(ImageTk.PhotoImage(img))
+            if (i + 1) % 20 == 0:
+                self.info.configure(text=f"生成补传 QR… {i+1}/{len(idxs)}")
+                self.root.update()
 
+        self._retransmit_photos = photos
         self._retransmit = idxs; self._rtx_idx = 0
-        self.info.configure(text=f"🎯 补传 {len(idxs)} 块: {idxs[:10]}{'…' if len(idxs)>10 else ''}  |  Esc=退出补传")
-        print(f"定向补传: {idxs}")
+        self.info.configure(text=f"🎯 补传 {len(idxs)} 块: [{idxs[0]}..{idxs[-1]}]  |  Esc=退出补传")
+        print(f"定向补传: {idxs[0]}..{idxs[-1]} ({len(idxs)} 块)")
 
     def _get_block(self, idx):
         bs = self._bs

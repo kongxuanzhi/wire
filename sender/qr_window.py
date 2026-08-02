@@ -206,6 +206,7 @@ class QRSenderApp:
         self._tick_id = None  # after id，用于取消旧定时器
         self._retransmit_frames = []  # 定向补传帧列表
         self._encoder = None          # LT 编码器引用（补传用）
+        self._sequential = False      # 顺序模式（s 键切换）
 
         # UI
         self.info = tk.Label(root, fg="#8cf", bg="black", font=("Menlo", 12))
@@ -223,6 +224,8 @@ class QRSenderApp:
         root.bind("<G>", lambda e: self._switch_grid())
         root.bind("<r>", lambda e: self._start_retransmit())
         root.bind("<R>", lambda e: self._start_retransmit())
+        root.bind("<s>", lambda e: self._toggle_sequential())
+        root.bind("<S>", lambda e: self._toggle_sequential())
         root.protocol("WM_DELETE_WINDOW", root.destroy)
 
         # macOS
@@ -260,7 +263,11 @@ class QRSenderApp:
         session_id = random.randint(1, 0xFFFF)
         encoder = LTEncoder(self._blob, bs, session_id)
         self._encoder = encoder
-        pool_size = max(32, int(k * POOL_FACTOR) + 16)
+        if self._sequential:
+            pool_size = k  # 顺序模式：只发 K 个原始块
+            name += " 顺序"
+        else:
+            pool_size = max(32, int(k * POOL_FACTOR) + 16)
 
         print(f"\n--- 档位: {name} ---")
         print(f"K={k}  blockLen={bs}  pool={pool_size}  {scan_delay}ms/帧")
@@ -378,6 +385,19 @@ class QRSenderApp:
         self.info.configure(text=f"已退出补传，恢复正常轮播")
         print("已退出定向补传模式")
 
+    def _toggle_sequential(self):
+        """切换顺序模式 / LT 喷泉模式。"""
+        self._sequential = not self._sequential
+        mode = "顺序" if self._sequential else "LT 喷泉"
+        print(f"\n切换到: {mode} 模式（重新编码…）")
+        if self._tick_id is not None:
+            self.root.after_cancel(self._tick_id)
+            self._tick_id = None
+        self.info.configure(text=f"切换至 {mode}…")
+        self.qr_label.configure(image="")
+        self.root.update()
+        self.root.after(10, self._rebuild)
+
     def _safe_quit(self):
         """安全退出，避免 macOS Tkinter destroy 卡死。"""
         sys.stdout.write("\033[?25h")  # 恢复光标
@@ -480,8 +500,9 @@ class QRSenderApp:
             for i in range(len(QR_PROFILES))
         )
         grid_str = f" {self._grid_cols}×{self._grid_rows}码" if self._use_grid else ""
+        seq_str = " 顺序" if self._sequential else ""
         self.info.configure(
-            text=f"#{self._shown}{grid_str}  {self._name}  K={self._k}  "
+            text=f"#{self._shown}{grid_str}{seq_str}  {self._name}  K={self._k}  "
                  f"{self._pool_size}帧  v{self._max_ver}  "
                  f"session:0x{self._session_id:04X}  MD5:{self._full_md5[:8]}…  "
                  f"|  {profiles_str}"

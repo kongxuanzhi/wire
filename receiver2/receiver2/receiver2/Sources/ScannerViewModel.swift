@@ -10,6 +10,7 @@ final class ScannerViewModel: NSObject, ObservableObject, AVCaptureVideoDataOutp
     @Published var elapsed: Double = 0
     @Published var rateKBs: Double = 0       // 全程平均
     @Published var instantKBs: Double = 0     // 最近 2 秒瞬时
+    @Published var lastBlock: Int? = nil       // 最近解码的块号
     @Published var frameCount = 0
     @Published var error: String?
     let store = ReceiverStore()
@@ -108,6 +109,7 @@ final class ScannerViewModel: NSObject, ObservableObject, AVCaptureVideoDataOutp
     private func ingest(_ p: Payload, _ seq: UInt32) {
         guard !seenSeqs.contains(seq) else { return }
         seenSeqs.insert(seq); frameCount += 1
+        lastBlock = Int(seq)
         _ = store.add(p)
         let n = Date(); fpsCnt += 1
         if n.timeIntervalSince(lastFps) > 1 { fps = Double(fpsCnt) / n.timeIntervalSince(lastFps); fpsCnt = 0; lastFps = n }

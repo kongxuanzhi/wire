@@ -59,6 +59,8 @@ struct ContentView: View {
                     Label("\(vm.instantKBs.formatted(.number.precision(.fractionLength(1)))) KB/s 瞬时", systemImage: "bolt.fill")
                         .foregroundStyle(.yellow)
                     Spacer()
+                    if let lb = vm.lastBlock { Text("块#\(lb)") }
+                    Spacer()
                     Label("\(vm.rateKBs.formatted(.number.precision(.fractionLength(1)))) KB/s 均", systemImage: "arrow.down")
                     // Spacer(); Label("\(Int(vm.elapsed))s", systemImage: "clock")
                     // Spacer(); Label("\(vm.frameCount) 帧", systemImage: "qrcode")
