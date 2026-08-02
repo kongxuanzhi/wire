@@ -38,3 +38,4 @@ sender/bigtest/
 .DS_Store
 *.log
 /tmp/
+third_party/

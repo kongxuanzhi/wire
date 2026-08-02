@@ -8,39 +8,69 @@ import 'package:path_provider/path_provider.dart';
 import 'crypto_service.dart';
 import 'fountain.dart';
 
-/// 单个喷泉编码符号（AES 解密后的帧）。
+// ============================================================
+// 帧格式常量
+// ============================================================
+const int _magicLT = 0xA3;
+const int _headerLen = 19; // MAGIC(1) + sessionId(2) + seq(4) + k(2) + blockLen(2) + totalLen(4) + hash4(4)
+
+/// 单个 LT 编码符号（AES 解密后的二进制帧）。
 ///
-/// 帧布局：MAGIC(0xA2) + K uint16 大端 + seed uint32 大端 + payload(bs 字节)。
+/// 帧布局（大端）：
+///   0  u8   MAGIC = 0xA3
+///   1  u16  sessionId
+///   3  u32  seq
+///   7  u16  k
+///   9  u16  blockLen
+///  11  u32  totalLen
+///  15  u32  fileHash4 (MD5 前 4 字节)
+///  19  N    payload (blockLen 字节)
 class Payload {
-  final int k; // 源块总数
-  final int seed; // 该符号的种子（决定系数向量）
-  final Uint8List data; // 编码后的 payload（bs 字节）
+  final int sessionId;
+  final int seq;
+  final int k;
+  final int blockLen;
+  final int totalLen;
+  final int fileHash4;
+  final Uint8List data;
 
-  Payload({required this.k, required this.seed, required this.data});
-
-  static const int magic = 0xA2;
+  Payload({
+    required this.sessionId,
+    required this.seq,
+    required this.k,
+    required this.blockLen,
+    required this.totalLen,
+    required this.fileHash4,
+    required this.data,
+  });
 
   factory Payload.fromFrame(Uint8List f) {
-    if (f.length < 8 || f[0] != magic) {
-      throw const FormatException('非本协议报文');
+    if (f.length < _headerLen || f[0] != _magicLT) {
+      throw const FormatException('非 LT 协议报文');
     }
-    final k = (f[1] << 8) | f[2];
-    final seed = (f[3] << 24) | (f[4] << 16) | (f[5] << 8) | f[6];
-    final data = Uint8List.sublistView(f, 7);
-    return Payload(k: k, seed: seed, data: data);
+    final dv = ByteData.sublistView(f);
+    return Payload(
+      sessionId: dv.getUint16(1, Endian.big),
+      seq: dv.getUint32(3, Endian.big),
+      k: dv.getUint16(7, Endian.big),
+      blockLen: dv.getUint16(9, Endian.big),
+      totalLen: dv.getUint32(11, Endian.big),
+      fileHash4: dv.getUint32(15, Endian.big),
+      data: Uint8List.sublistView(f, _headerLen),
+    );
   }
 }
 
-/// 喷泉码解码 + 续传持久化 + 文件重建。
+/// LT 喷泉码解码 + 续传持久化 + 文件重建。
 ///
 /// 缓存目录结构：
 ///   appDir/aircache/
-///     meta.json     记录 K、bs
-///     symbols.bin   已采纳（提升秩）的符号记录：重复的 [seed uint32 BE][payload bs]
+///     meta.json     {k, blockLen, sessionId, totalLen}
+///     symbols.bin   已采纳（提升秩）的帧：[sessionId:2][seq:4][k:2][blockLen:2][totalLen:4][payload:blockLen]
 ///     restored/     解压还原的原始目录
 ///     restored.zip  导出用压缩包
 class ReceiverStore {
-  final FountainDecoder decoder = FountainDecoder();
+  final LTDecoder decoder = LTDecoder();
 
   late Directory _root;
   late File _metaFile;
@@ -51,7 +81,7 @@ class ReceiverStore {
   File get restoredZip => File('${_root.path}/restored.zip');
 
   int get k => decoder.k;
-  int get rank => decoder.rank;
+  int get rank => decoder.solvedCount;
   double get progress => decoder.progress;
   bool get isComplete => decoder.isComplete;
 
@@ -69,45 +99,83 @@ class ReceiverStore {
 
   Future<void> _replayFromDisk() async {
     decoder.reset();
-    int? k;
-    int? bs;
-    if (await _metaFile.exists()) {
-      try {
-        final m = jsonDecode(await _metaFile.readAsString()) as Map;
-        k = (m['k'] as num?)?.toInt();
-        bs = (m['bs'] as num?)?.toInt();
-      } catch (_) {}
+    if (!await _metaFile.exists()) return;
+    int? k, bs, sessionId, totalLen;
+    try {
+      final m = jsonDecode(await _metaFile.readAsString()) as Map;
+      k = (m['k'] as num?)?.toInt();
+      bs = (m['blockLen'] as num?)?.toInt();
+      sessionId = (m['sessionId'] as num?)?.toInt();
+      totalLen = (m['totalLen'] as num?)?.toInt();
+    } catch (_) {
+      await _clearCache();
+      return;
     }
-    if (k != null && bs != null && await _symbolsFile.exists()) {
+    if (k == null || bs == null || sessionId == null ||
+        totalLen == null || k <= 0 || bs <= 0) {
+      await _clearCache();
+      return;
+    }
+    if (!await _symbolsFile.exists()) return;
+
+    try {
       final bytes = await _symbolsFile.readAsBytes();
-      final rec = 4 + bs;
-      for (var off = 0; off + rec <= bytes.length; off += rec) {
-        final seed = (bytes[off] << 24) |
-            (bytes[off + 1] << 16) |
-            (bytes[off + 2] << 8) |
-            bytes[off + 3];
-        final payload = Uint8List.sublistView(bytes, off + 4, off + 4 + bs);
-        decoder.addSymbol(seed, k, payload);
+      if (bytes.isEmpty) return;
+      final recLen = 14 + bs;
+      if (recLen <= 14 || recLen > bytes.length) {
+        await _clearCache();
+        return;
       }
+      for (var off = 0; off + recLen <= bytes.length; off += recLen) {
+        final dv = ByteData.sublistView(bytes, off, recLen);
+        final sid = dv.getUint16(0, Endian.big);
+        final seq = dv.getUint32(2, Endian.big);
+        final kk = dv.getUint16(6, Endian.big);
+        final bLen = dv.getUint16(8, Endian.big);
+        final tLen = dv.getUint32(10, Endian.big);
+        final payload = Uint8List.sublistView(bytes, off + 14, off + recLen);
+        decoder.addFrame(seq, kk, bLen, sid, tLen, payload);
+      }
+    } catch (_) {
+      await _clearCache();
     }
   }
 
-  /// 收到一个符号，喂入解码器。返回是否提升了秩（新的线性无关符号）。
-  /// 提升秩的符号会持久化，供续传重放。
+  Future<void> _clearCache() async {
+    decoder.reset();
+    try { await _metaFile.delete(); } catch (_) {}
+    try { await _symbolsFile.delete(); } catch (_) {}
+    await _symSink?.close();
+    _symSink = null;
+  }
+
+  /// 收到一个符号，喂入解码器。返回是否推进了秩（即新信息）。
+  /// 推进秩的符号会持久化，供续传重放。
   Future<bool> addPayload(Payload p) async {
     final firstTime = !decoder.ready;
-    final increased = decoder.addSymbol(p.seed, p.k, p.data);
+    // 判断秩是否提升：记录当前 solved 数，喂入后再比较
+    final before = decoder.solvedCount;
+    decoder.addFrame(p.seq, p.k, p.blockLen, p.sessionId, p.totalLen, p.data);
+    final increased = decoder.solvedCount > before || firstTime;
+
     if (firstTime) {
-      await _metaFile.writeAsString(jsonEncode({'k': p.k, 'bs': p.data.length}));
+      await _metaFile.writeAsString(jsonEncode({
+        'k': p.k,
+        'blockLen': p.blockLen,
+        'sessionId': p.sessionId,
+        'totalLen': p.totalLen,
+      }));
     }
-    if (increased) {
+
+    if (increased || (firstTime && decoder.solvedCount > 0)) {
       _symSink ??= _symbolsFile.openWrite(mode: FileMode.append);
-      final head = Uint8List(4)
-        ..[0] = (p.seed >> 24) & 0xFF
-        ..[1] = (p.seed >> 16) & 0xFF
-        ..[2] = (p.seed >> 8) & 0xFF
-        ..[3] = p.seed & 0xFF;
-      _symSink!.add(head);
+      final head = ByteData(14)
+        ..setUint16(0, p.sessionId, Endian.big)
+        ..setUint32(2, p.seq, Endian.big)
+        ..setUint16(6, p.k, Endian.big)
+        ..setUint16(8, p.blockLen, Endian.big)
+        ..setUint32(10, p.totalLen, Endian.big);
+      _symSink!.add(head.buffer.asUint8List());
       _symSink!.add(p.data);
     }
     return increased;
@@ -117,7 +185,7 @@ class ReceiverStore {
   Future<({bool ok, Map<String, Uint8List> files})> finalizeAndExtract() async {
     await _symSink?.flush();
     try {
-      final bytes = decoder.solve(); // 含尾部补零，gzip 会忽略
+      final bytes = decoder.assemble();
       final files = CryptoService.extractTarGz(bytes);
       await _persistRestored(files);
       return (ok: true, files: files);
@@ -152,9 +220,7 @@ class ReceiverStore {
 
   /// 清空全部缓存与还原结果，重新开始。
   Future<void> clear() async {
-    await _symSink?.close();
-    _symSink = null;
-    decoder.reset();
+    await _clearCache();
     if (await _root.exists()) {
       await _root.delete(recursive: true);
     }

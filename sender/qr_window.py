@@ -1,0 +1,355 @@
+#!/usr/bin/env python3
+"""
+LT 喷泉码 QR 发送端 · 直接窗口显示版
+======================================
+零依赖（Tkinter + PIL 均为 Python 内置），无需浏览器、无需服务器。
+打开即全屏轮播 QR 码，手机扫码即可接收。
+
+用法：python3 qr_window.py
+退出：Esc / Ctrl+C / 关闭窗口
+"""
+
+import io, os, sys, math, random, struct, time
+import hashlib, tarfile
+import tkinter as tk
+from tkinter import messagebox
+
+import qrcode
+from qrcode.constants import ERROR_CORRECT_L
+from Crypto.Cipher import AES
+from Crypto.Util.Padding import pad
+from PIL import Image, ImageDraw
+
+# ═══════════════════════════════════════════════════════════
+# 配置
+# ═══════════════════════════════════════════════════════════
+KEY          = b"0123456789abcdef0123456789abcdef"
+IV           = b"abcdef9876543210"
+SRC_FOLDER   = os.path.join(os.path.dirname(__file__), "bigtest")
+POOL_FACTOR  = 1.5
+ECC          = ERROR_CORRECT_L
+QR_BORDER    = 1
+
+# QR 档位（运行时按 1-5 切换）
+# 越小检测越快，越大单帧数据多。按需选择最优。
+QR_PROFILES = [
+    ("v5  微型",     70,  33, 10),  # 37×37 ~370px, 检测 ~30fps
+    ("v10 小型",    240,  33,  7),  # 57×57 ~399px
+    ("v18 中型",    620,  40,  5),  # 89×89 ~445px
+    ("v27 大型",   1400,  40,  4),  # 125×125 ~500px
+    ("v40 极限",   2800,  33,  4),  # 177×177 ~708px
+]
+DEFAULT_PROFILE = 0  # 默认 v5 微型
+
+MAGIC       = 0xA3
+SOLITON_C   = 0.1
+SOLITON_DELTA = 0.5
+LN2         = 0.6931471805599453
+
+# ═══════════════════════════════════════════════════════════
+# LT 数学（与 qr_sender.py / Dart 逐位一致）
+# ═══════════════════════════════════════════════════════════
+
+def dlog(x):
+    e, m = 0, x
+    while m >= 1.5: m /= 2.0; e += 1
+    while m < 0.75: m *= 2.0; e -= 1
+    z = (m - 1) / (m + 1)
+    z2, term, s = z * z, z, 0.0
+    for n in range(1, 22, 2): s += term / n; term *= z2
+    return e * LN2 + 2 * s
+
+def splitmix32(seed):
+    s = seed & 0xFFFFFFFF
+    while True:
+        s = (s + 0x9E3779B9) & 0xFFFFFFFF
+        t = s ^ (s >> 16)
+        t = (t * 0x21F0AAAD) & 0xFFFFFFFF
+        t ^= t >> 15
+        t = (t * 0x735A2D97) & 0xFFFFFFFF
+        t ^= t >> 15
+        yield t
+
+def frame_seed(sid, seq):
+    h = (((sid + 1) * 0x9E3779B1) & 0xFFFFFFFF) ^ ((seq + 0x85EBCA6B) & 0xFFFFFFFF)
+    h &= 0xFFFFFFFF
+    h = ((h ^ (h >> 13)) * 0xC2B2AE35) & 0xFFFFFFFF
+    return (h ^ (h >> 16)) & 0xFFFFFFFF
+
+def soliton_cdf(k):
+    if k == 1: return [1.0]
+    R = max(1.0, SOLITON_C * dlog(k / SOLITON_DELTA) * math.sqrt(k))
+    spike = min(k, math.ceil(k / R))
+    cdf, total = [0.0] * k, 0.0
+    for d in range(1, k + 1):
+        rho = 1.0 / k if d == 1 else 1.0 / (d * (d - 1))
+        tau = 0.0
+        if d < spike: tau = R / (d * k)
+        elif d == spike: tau = (R * max(0.0, dlog(R / SOLITON_DELTA))) / k
+        total += rho + tau; cdf[d - 1] = total
+    inv = 1.0 / total
+    for i in range(k): cdf[i] *= inv
+    cdf[k - 1] = 1.0
+    return cdf
+
+def frame_indices(k, cdf, sid, seq):
+    rng = splitmix32(frame_seed(sid, seq))
+    u = next(rng) * (2.0 ** -32)
+    lo, hi = 0, k - 1
+    while lo < hi:
+        mid = (lo + hi) >> 1
+        if cdf[mid] >= u: hi = mid
+        else: lo = mid + 1
+    d = min(k, lo + 1)
+    if d > (k >> 3):
+        scratch = list(range(k)); out = []
+        for i in range(d):
+            j = i + (next(rng) % (k - i))
+            scratch[i], scratch[j] = scratch[j], scratch[i]
+            out.append(scratch[i])
+        return out
+    else:
+        seen = set()
+        while len(seen) < d: seen.add(next(rng) % k)
+        return list(seen)
+
+# ═══════════════════════════════════════════════════════════
+# 打包 & 编码
+# ═══════════════════════════════════════════════════════════
+
+def build_targz(src):
+    if not os.path.isdir(src): sys.exit(f"文件夹不存在: {src}")
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz", compresslevel=9) as tar:
+        base = os.path.basename(os.path.normpath(src)) or "root"
+        tar.add(src, arcname=base, recursive=True)
+    return buf.getvalue()
+
+class LTEncoder:
+    def __init__(self, payload, block_len, session_id):
+        self.k = max(1, (len(payload) + block_len - 1) // block_len)
+        self.block_len = block_len
+        self.session_id = session_id & 0xFFFF
+        self.total_len = len(payload)
+        padded = payload + b"\x00" * (self.k * block_len - len(payload))
+        self._blocks = [padded[i*block_len:(i+1)*block_len] for i in range(self.k)]
+        self._cdf = soliton_cdf(self.k)
+
+    def encode(self, seq):
+        indices = frame_indices(self.k, self._cdf, self.session_id, seq)
+        out = bytearray(self.block_len)
+        for idx in indices:
+            blk = self._blocks[idx]
+            for b in range(self.block_len): out[b] ^= blk[b]
+        return bytes(out)
+
+# ═══════════════════════════════════════════════════════════
+# QR 渲染
+# ═══════════════════════════════════════════════════════════
+
+def make_qr_image(data_bytes, force_version, module_px):
+    """直接从 bytes 生成 QR PIL Image（RGB 模式，白底黑码）。"""
+    qr = qrcode.QRCode(version=force_version, error_correction=ECC,
+                       border=QR_BORDER, box_size=1)
+    qr.add_data(data_bytes)
+    qr.make(fit=(force_version is None))
+    # 用库内置渲染，输出 "L" 灰度图，0=黑 255=白
+    img = qr.make_image(fill_color="black", back_color="white")
+    img = img.convert("RGB")
+    if module_px > 1:
+        w, h = img.size
+        img = img.resize((w * module_px, h * module_px), Image.NEAREST)
+    return img
+
+# ═══════════════════════════════════════════════════════════
+# Tkinter 窗口
+# ═══════════════════════════════════════════════════════════
+
+class QRSenderApp:
+    def __init__(self, root, blob, full_md5):
+        self.root = root
+        self.root.configure(bg="black")
+        self._blob = blob
+        self._full_md5 = full_md5
+        self._file_hash4 = int.from_bytes(hashlib.md5(blob).digest()[:4], "big")
+        self._profile_idx = DEFAULT_PROFILE
+        self._tick_id = None  # after id，用于取消旧定时器
+
+        # UI
+        self.info = tk.Label(root, fg="#8cf", bg="black", font=("Menlo", 12))
+        self.info.pack(pady=(8, 0))
+        self.qr_label = tk.Label(root, bg="white")
+        self.qr_label.pack(expand=True, fill="both", padx=10, pady=5)
+
+        # 按键
+        root.bind("<Escape>", lambda e: root.destroy())
+        root.bind("<F11>", lambda e: self._toggle_fullscreen())
+        root.bind("<q>", lambda e: root.destroy())
+        for i in range(1, len(QR_PROFILES) + 1):
+            root.bind(str(i), lambda e, idx=i-1: self._switch_profile(idx))
+        root.protocol("WM_DELETE_WINDOW", root.destroy)
+
+        # macOS
+        if sys.platform == "darwin":
+            try:
+                self.root.lift()
+                self.root.attributes("-topmost", True)
+                self.root.after_idle(lambda: self.root.attributes("-topmost", False))
+            except Exception:
+                pass
+
+        self._rebuild()
+
+    # ── 编码 & 渲染 ──
+
+    def _rebuild(self):
+        """（重新）编码全部帧并预渲染 QR。切换档位时调用。"""
+        name, chunk_size, scan_delay, module_px = QR_PROFILES[self._profile_idx]
+        bs = chunk_size
+
+        k = max(1, (len(self._blob) + bs - 1) // bs)
+        session_id = random.randint(1, 0xFFFF)
+        encoder = LTEncoder(self._blob, bs, session_id)
+        pool_size = max(32, int(k * POOL_FACTOR) + 16)
+
+        print(f"\n--- 档位: {name} ---")
+        print(f"K={k}  blockLen={bs}  pool={pool_size}  {scan_delay}ms/帧")
+        print(f"生成 {pool_size} 个 LT 帧…")
+
+        # 生成加密帧
+        raw_frames = []
+        for seq in range(pool_size):
+            payload = encoder.encode(seq)
+            header = struct.pack(">BHIHHII",
+                MAGIC, session_id, seq & 0xFFFFFFFF,
+                k, bs, len(self._blob), self._file_hash4 & 0xFFFFFFFF)
+            cipher = AES.new(KEY, AES.MODE_CBC, IV)
+            ct = cipher.encrypt(pad(header + payload, AES.block_size))
+            raw_frames.append(ct)
+
+        # 统一 QR version
+        max_ver = 0
+        for data in raw_frames:
+            probe = qrcode.QRCode(error_correction=ECC, border=QR_BORDER, box_size=1)
+            probe.add_data(data)
+            probe.make(fit=True)
+            max_ver = max(max_ver, probe.version)
+
+        modules = 17 + 4 * max_ver
+        img_px = (modules + 2 * QR_BORDER) * module_px
+        self.root.geometry(f"{img_px + 40}x{img_px + 70}")
+
+        print(f"QR v{max_ver} {modules}×{modules}模块 {img_px}×{img_px}px  预渲染…")
+
+        # 预渲染 PhotoImage
+        from PIL import ImageTk
+        photos = []
+        for i, data in enumerate(raw_frames):
+            img = make_qr_image(data, max_ver, module_px)
+            photos.append(ImageTk.PhotoImage(img))
+            if (i + 1) % 100 == 0 or i + 1 == len(raw_frames):
+                pct = (i + 1) * 100 // len(raw_frames)
+                self.info.configure(
+                    text=f"渲染 {name} … {i+1}/{len(raw_frames)} ({pct}%)")
+                self.root.update()  # 刷新 UI，避免假死
+                print(f"  … {i+1}/{len(raw_frames)}")
+
+        self._name = name
+        self._scan_delay = scan_delay
+        self._session_id = session_id
+        self._k = k
+        self._bs = bs
+        self._modules = modules
+        self._max_ver = max_ver
+        self._pool_size = pool_size
+        self._photos = photos
+        self._order = list(range(len(photos)))
+        self._shown = 0
+
+        # 预估
+        est = k * 1.15 / (1000.0 / scan_delay)
+        print(f"30fps 手机检测 ≈ {est:.0f}s 收齐  |  Esc=退出  1-{len(QR_PROFILES)}=切换档位")
+        self._start_ticking()
+
+    def _start_ticking(self):
+        if self._tick_id is not None:
+            self.root.after_cancel(self._tick_id)
+        self.root.after_idle(lambda: self._tick(0))
+
+    # ── 档位切换 ──
+
+    def _switch_profile(self, idx):
+        if idx == self._profile_idx: return
+        self._profile_idx = idx
+        # 先停旧定时器，更新 UI 提示，再用 after 延迟执行重构建
+        if self._tick_id is not None:
+            self.root.after_cancel(self._tick_id)
+            self._tick_id = None
+        self.info.configure(text=f"切换档位中… 请稍候")
+        self.qr_label.configure(image="")
+        self.root.update()
+        self.root.after(10, self._rebuild)
+
+    # ── 显示 ──
+
+    def _toggle_fullscreen(self):
+        try:
+            cur = self.root.attributes("-fullscreen")
+            self.root.attributes("-fullscreen", not cur)
+        except Exception:
+            pass
+
+    def _tick(self, _unused=0):
+        if not self.root.winfo_exists(): return
+
+        random.shuffle(self._order)
+        idx = self._order[0]
+        self._shown += 1
+
+        self.qr_label.configure(image=self._photos[idx])
+        self.qr_label.image = self._photos[idx]
+
+        profiles_str = "  ".join(
+            f"[{i+1}]{QR_PROFILES[i][0]}" if i != self._profile_idx
+            else f"▶{QR_PROFILES[i][0]}◀"
+            for i in range(len(QR_PROFILES))
+        )
+        self.info.configure(
+            text=f"#{self._shown}  {self._name}  K={self._k}  "
+                 f"{self._pool_size}帧  v{self._max_ver}  "
+                 f"session:0x{self._session_id:04X}  MD5:{self._full_md5[:8]}…  "
+                 f"|  {profiles_str}"
+        )
+
+        self._tick_id = self.root.after(self._scan_delay, lambda: self._tick(0))
+
+
+# ═══════════════════════════════════════════════════════════
+# 主入口
+# ═══════════════════════════════════════════════════════════
+
+def main():
+    if len(KEY) != 32: sys.exit(f"KEY 需 32 字节，当前 {len(KEY)}")
+    if len(IV) != 16: sys.exit(f"IV 需 16 字节，当前 {len(IV)}")
+
+    print("打包 tar.gz…")
+    blob = build_targz(SRC_FOLDER)
+    full_md5 = hashlib.md5(blob).hexdigest()
+    print(f"文件: {len(blob):,} B  MD5: {full_md5}")
+
+    root = tk.Tk()
+    try:
+        app = QRSenderApp(root, blob, full_md5)
+        root.update()
+        root.mainloop()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        try:
+            root.destroy()
+        except Exception:
+            pass
+
+
+if __name__ == "__main__":
+    main()

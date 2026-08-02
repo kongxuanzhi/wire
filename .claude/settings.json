@@ -19,7 +19,23 @@
       "Bash(dart /tmp/streamtest.dart)",
       "Bash(dart /tmp/streamtest2.dart)",
       "Bash(echo \"EXIT=$?\")",
-      "Bash(echo \"INSTALL_EXIT=$?\")"
+      "Bash(echo \"INSTALL_EXIT=$?\")",
+      "Bash(python3 sender/gen_test_vectors.py)",
+      "Bash(dart test *)",
+      "Bash(conda info *)",
+      "Bash(pip3 list *)",
+      "Bash(python3 html_sender.py)",
+      "Bash(python3 -c \"import ast; ast.parse\\(open\\('/Users/faiyer/workspace/wirelesstrans/sender/qr_window.py'\\).read\\(\\)\\); print\\('语法正确'\\)\")",
+      "Bash(python3 -c \"import tkinter as tk; root=tk.Tk\\(\\); root.title\\('test'\\); root.geometry\\('300x200'\\); tk.Label\\(root,text='Tkinter OK'\\).pack\\(\\); root.after\\(2000, root.destroy\\); root.mainloop\\(\\); print\\('done'\\)\")",
+      "Bash(kill %2)",
+      "Bash(python3 -c \"import tkinter as tk; print\\('Tk version:', tk.TkVersion\\); root=tk.Tk\\(\\); print\\('window created:', root.winfo_id\\(\\)\\); root.destroy\\(\\)\")",
+      "Bash(python3 -c \"import ast; ast.parse\\(open\\('sender/qr_window.py'\\).read\\(\\)\\); print\\('语法 ✓'\\)\")",
+      "Bash(python3 -c \"import ast; ast.parse\\(open\\('/Users/faiyer/workspace/wirelesstrans/sender/qr_window.py'\\).read\\(\\)\\); print\\('✓'\\)\")",
+      "Bash(dd if=/dev/urandom of=/Users/faiyer/workspace/wirelesstrans/sender/bigtest/big_random.bin bs=1024 count=524)",
+      "Bash(python3 qr_window.py)",
+      "Bash(kill %3)",
+      "Bash(kill %4)",
+      "Bash(kill %5)"
     ]
   }
 }

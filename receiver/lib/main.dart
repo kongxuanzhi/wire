@@ -174,7 +174,7 @@ class _HomePageState extends State<HomePage> {
             _statusCard(),
             const SizedBox(height: 16),
             if (k > 0) ...[
-              Text('解码进度：$rank / $k 块（喷泉码）',
+              Text('解码进度：$rank / $k 块（LT 喷泉码）',
                   style: const TextStyle(fontSize: 16)),
               const SizedBox(height: 8),
               ClipRRect(
@@ -324,7 +324,7 @@ class _SettingsPageState extends State<SettingsPage> {
   }
 }
 
-/// 全屏扫码页
+/// 扫码页（支持实时 + 连拍两种模式）
 class ScanPage extends StatefulWidget {
   final ReceiverStore store;
   final String keyStr;
@@ -338,86 +338,227 @@ class ScanPage extends StatefulWidget {
   State<ScanPage> createState() => _ScanPageState();
 }
 
+enum _ScanMode { live, burst }
+
 class _ScanPageState extends State<ScanPage> {
   final MobileScannerController _controller = MobileScannerController(
-    detectionSpeed: DetectionSpeed.noDuplicates,
+    detectionSpeed: DetectionSpeed.normal,
     formats: const [BarcodeFormat.qrCode],
   );
-  final Set<String> _seen = {}; // 已处理的原始二维码文本，避免重复解密
-  bool _busy = false; // 求解中，暂停处理
-  int _symbols = 0; // 已扫入的有效符号数
+
+  // ── 通用状态 ──
+  bool _busy = false;
   String _hint = '';
+
+  // ── 实时模式状态 ──
+  final Set<int> _liveSeen = {};
+  int _liveSymbols = 0;
+  DateTime? _firstFrameAt;
+  double _rateKBs = 0;
+  double _elapsedSec = 0;
+
+  // ── 连拍模式状态 ──
+  _ScanMode _mode = _ScanMode.live;
+  final List<Uint8List> _burstBuffer = [];  // 存储原始 QR 字节（密文）
+  final Set<String> _burstDedup = {};        // 去重
+  bool _recording = false;
+  DateTime? _recStart;
 
   ReceiverStore get store => widget.store;
 
+  Uint8List? _extractBytes(Barcode bc) {
+    if (bc.rawBytes != null && bc.rawBytes!.isNotEmpty) return bc.rawBytes;
+    final rv = bc.rawValue;
+    if (rv != null && rv.isNotEmpty) {
+      try { return Uint8List.fromList(rv.codeUnits); } catch (_) {}
+    }
+    return null;
+  }
+
+  // ═══════════════════════════════════════════════════════════
+  // 统一检测入口（回调引用不变，内部按模式分发）
+  // ═══════════════════════════════════════════════════════════
+
   Future<void> _onDetect(BarcodeCapture cap) async {
+    if (_mode == _ScanMode.live) {
+      await _liveDetect(cap);
+    } else {
+      _burstDetect(cap);
+    }
+  }
+
+  // ═══════════════════════════════════════════════════════════
+  // 实时模式
+  // ═══════════════════════════════════════════════════════════
+
+  void _liveUpdateStats() {
+    if (_firstFrameAt == null || store.k == 0) return;
+    _elapsedSec = DateTime.now().difference(_firstFrameAt!).inMilliseconds / 1000.0;
+    final gb = store.rank * store.decoder.blockLen;
+    _rateKBs = _elapsedSec > 0.1 ? (gb / 1024.0) / _elapsedSec : 0;
+  }
+
+  Future<void> _liveDetect(BarcodeCapture cap) async {
     if (_busy) return;
     var changed = false;
     for (final bc in cap.barcodes) {
-      final raw = bc.rawValue;
-      if (raw == null || raw.isEmpty) continue;
-      if (_seen.contains(raw)) continue;
-      _seen.add(raw);
+      final raw = _extractBytes(bc);
+      if (raw == null) continue;
 
       Uint8List frame;
-      try {
-        frame = CryptoService.decryptFrame(raw, widget.keyStr, widget.ivStr);
-      } catch (_) {
-        continue; // 解密失败：静默丢弃
-      }
+      try { frame = CryptoService.decryptFrame(raw, widget.keyStr, widget.ivStr); }
+      catch (_) { continue; }
+
       Payload p;
-      try {
-        p = Payload.fromFrame(frame);
-      } catch (_) {
-        continue; // 非本协议报文：丢弃
-      }
-      _symbols++;
-      final increased = await store.addPayload(p); // 喂入喷泉解码器
-      _hint = '已解码 ${store.rank}/${store.k} 块 · 扫入 $_symbols 符号';
+      try { p = Payload.fromFrame(frame); }
+      catch (_) { continue; }
+
+      if (_liveSeen.contains(p.seq)) continue;
+      _liveSeen.add(p.seq);
+      _firstFrameAt ??= DateTime.now();
+      _liveSymbols++;
+      await store.addPayload(p);
+      _liveUpdateStats();
+
       changed = true;
-      if (increased && store.isComplete) {
-        await _finish();
-        return;
-      }
+      if (store.isComplete) { await _finish(); return; }
     }
     if (changed && mounted) setState(() {});
   }
 
-  Future<void> _finish() async {
+  // ═══════════════════════════════════════════════════════════
+  // 连拍模式
+  // ═══════════════════════════════════════════════════════════
+
+  int _fpsNow = 0;
+  int _fpsCount = 0;
+  DateTime? _fpsLast;
+
+  void _burstDetect(BarcodeCapture cap) {
+    if (!_recording) return;
+
+    // FPS 计数器
+    final now = DateTime.now();
+    _fpsCount++;
+    if (_fpsLast == null || now.difference(_fpsLast!).inMilliseconds > 1000) {
+      _fpsNow = _fpsCount;
+      _fpsCount = 0;
+      _fpsLast = now;
+    }
+
+    for (final bc in cap.barcodes) {
+      final raw = _extractBytes(bc);
+      if (raw == null) continue;
+      // 用 raw bytes 的 SHA-256 前 8 字节做快速去重
+      final fp = '${raw.length}:${_quickHash(raw)}';
+      if (_burstDedup.add(fp)) {
+        _burstBuffer.add(Uint8List.fromList(raw));
+      }
+    }
+
+    final secs = _recStart != null
+        ? now.difference(_recStart!).inMilliseconds / 1000.0
+        : 0.0;
+    _hint = '${_burstBuffer.length}帧 / ${secs.toStringAsFixed(0)}s  ·  '
+        '检测 ~$_fpsNow fps';
+
+    if (mounted) setState(() {});
+  }
+
+  String _quickHash(Uint8List d) {
+    final n = d.length < 32 ? d.length : 32;
+    final sb = StringBuffer();
+    for (var i = 0; i < n; i++) sb.write(d[i].toRadixString(16).padLeft(2, '0'));
+    return sb.toString();
+  }
+
+  void _startRecording() {
+    setState(() {
+      _burstBuffer.clear();
+      _burstDedup.clear();
+      _recording = true;
+      _recStart = DateTime.now();
+      _hint = '录制中…对准屏幕，保持稳定';
+    });
+  }
+
+  void _stopRecording() {
+    setState(() => _recording = false);
+    _processBurst();
+  }
+
+  Future<void> _processBurst() async {
+    final total = _burstBuffer.length;
+    if (total == 0) {
+      setState(() => _hint = '未捕获到任何帧，请重试');
+      return;
+    }
+    final elapsed = DateTime.now().difference(_recStart!).inMilliseconds / 1000.0;
     setState(() {
       _busy = true;
-      _hint = '已凑齐 K 块，正在求解并解压…';
+      _hint = '录制完成：${total}帧 / ${elapsed.toStringAsFixed(0)}s · 开始解密处理…';
     });
+
+    store.clear(); // 清旧数据
+    final t0 = DateTime.now();
+    var ok = 0;
+    for (var i = 0; i < total; i++) {
+      Uint8List frame;
+      try { frame = CryptoService.decryptFrame(_burstBuffer[i], widget.keyStr, widget.ivStr); }
+      catch (_) { continue; }
+
+      Payload p;
+      try { p = Payload.fromFrame(frame); }
+      catch (_) { continue; }
+
+      await store.addPayload(p);
+      ok++;
+      if (store.isComplete) break;
+
+      // 每 10 帧更新一次进度
+      if ((i + 1) % 10 == 0 || i == total - 1) {
+        final dt = DateTime.now().difference(t0).inMilliseconds / 1000.0;
+        final r = store.rank;
+        setState(() {
+          _hint = '处理 $i/$total · 解密 $ok · 已解 $r/${store.k} 块 · ${dt.toStringAsFixed(1)}s';
+        });
+        // 让 UI 有机会刷新
+        await Future<void>.delayed(const Duration(milliseconds: 0));
+      }
+    }
+
+    if (store.isComplete) {
+      await _finish();
+    } else {
+      final r = store.rank;
+      setState(() {
+        _busy = false;
+        _hint = '处理完成，但未凑齐（$r/${store.k} 块）。可再次录制补充。';
+      });
+    }
+  }
+
+  // ═══════════════════════════════════════════════════════════
+  // 通用
+  // ═══════════════════════════════════════════════════════════
+
+  Future<void> _finish() async {
+    setState(() { _busy = true; _hint = '已凑齐 K 块，正在求解并解压…'; });
     await _controller.stop();
     final r = await store.finalizeAndExtract();
     if (!r.ok) {
-      // 理论上凑齐 K 块即可解出；失败多为数据异常，允许继续扫
       setState(() {
         _busy = false;
-        _hint = '求解/解压失败，继续扫描…';
-        _seen.clear();
+        _hint = '求解/解压失败。可重新录制。';
+        _burstBuffer.clear();
+        _burstDedup.clear();
+        _liveSeen.clear();
       });
       await _controller.start();
-      _dialog('解压失败', '已达满秩但解压未通过，请继续扫描或清空重来。');
       return;
     }
     if (!mounted) return;
-    Navigator.pop(context, r.files); // 返回还原结果
-  }
-
-  void _dialog(String title, String msg) {
-    if (!mounted) return;
-    showDialog(
-      context: context,
-      builder: (_) => AlertDialog(
-        title: Text(title),
-        content: Text(msg),
-        actions: [
-          TextButton(
-              onPressed: () => Navigator.pop(context), child: const Text('好'))
-        ],
-      ),
-    );
+    Navigator.pop(context, r.files);
   }
 
   @override
@@ -426,16 +567,46 @@ class _ScanPageState extends State<ScanPage> {
     super.dispose();
   }
 
+  // ═══════════════════════════════════════════════════════════
+  // UI
+  // ═══════════════════════════════════════════════════════════
+
   @override
   Widget build(BuildContext context) {
     final k = store.k;
     final rank = store.rank;
-    final progress = k > 0 ? rank / k : 0.0;
+
     return Scaffold(
-      appBar: AppBar(title: const Text('喷泉码扫码接收')),
+      appBar: AppBar(
+        title: Text(_mode == _ScanMode.live ? '实时扫码' : '连拍模式'),
+        actions: [
+          // 模式切换
+          SegmentedButton<_ScanMode>(
+            segments: const [
+              ButtonSegment(value: _ScanMode.live, label: Text('实时')),
+              ButtonSegment(value: _ScanMode.burst, label: Text('连拍')),
+            ],
+            selected: {_mode},
+            onSelectionChanged: (s) {
+              setState(() {
+                _mode = s.first;
+                _recording = false;
+                _hint = '';
+                if (_mode == _ScanMode.live) {
+                  store.clear();
+                  _liveSeen.clear();
+                  _liveSymbols = 0;
+                  _firstFrameAt = null;
+                }
+              });
+            },
+          ),
+          const SizedBox(width: 8),
+        ],
+      ),
       body: Column(
         children: [
-          // —— 顶部：缩小的摄像头预览 ——
+          // ── 摄像头预览 ──
           SizedBox(
             height: 240,
             width: double.infinity,
@@ -446,98 +617,179 @@ class _ScanPageState extends State<ScanPage> {
                   controller: _controller,
                   onDetect: _onDetect,
                   errorBuilder: (context, error, child) => Center(
-                    child: Padding(
-                      padding: const EdgeInsets.all(16),
-                      child: Column(
-                        mainAxisAlignment: MainAxisAlignment.center,
-                        children: [
-                          const Icon(Icons.no_photography,
-                              size: 40, color: Colors.redAccent),
-                          const SizedBox(height: 8),
-                          Text('相机不可用：${error.errorCode}\n请在系统设置授予相机权限。',
-                              textAlign: TextAlign.center,
-                              style: const TextStyle(fontSize: 12)),
-                        ],
-                      ),
-                    ),
+                    child: Text('相机不可用：${error.errorCode}',
+                        style: const TextStyle(fontSize: 12)),
                   ),
                 ),
                 Center(
                   child: Container(
-                    width: 180,
-                    height: 180,
+                    width: 180, height: 180,
                     decoration: BoxDecoration(
                       border: Border.all(color: Colors.tealAccent, width: 2),
                       borderRadius: BorderRadius.circular(10),
                     ),
                   ),
                 ),
+                // 右上角状态
                 Positioned(
-                  top: 8,
-                  right: 8,
+                  top: 8, right: 8,
                   child: Container(
-                    padding:
-                        const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
                     decoration: BoxDecoration(
                       color: Colors.black.withValues(alpha: 0.6),
                       borderRadius: BorderRadius.circular(20),
                     ),
-                    child: Text(k > 0 ? '$rank / $k 块' : '识别中…',
-                        style: const TextStyle(
-                            fontWeight: FontWeight.bold, fontSize: 13)),
+                    child: Text(
+                      _mode == _ScanMode.burst
+                          ? _recording
+                              ? '● 录制 ${_burstBuffer.length} 帧'
+                              : '待命'
+                          : k > 0
+                              ? '${_rateKBs.toStringAsFixed(1)} KB/s  $rank/$k'
+                              : '实时',
+                      style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 13),
+                    ),
                   ),
                 ),
               ],
             ),
           ),
           const Divider(height: 1),
-          // —— 喷泉解码进度 ——
+          // ── 下方控制区 ──
           Expanded(
             child: Padding(
               padding: const EdgeInsets.all(20),
-              child: Column(
-                mainAxisAlignment: MainAxisAlignment.center,
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  Text(
-                    k > 0 ? '解码进度  $rank / $k 块' : '对准服务器屏幕上的二维码…',
-                    textAlign: TextAlign.center,
-                    style: const TextStyle(
-                        fontSize: 20, fontWeight: FontWeight.bold),
-                  ),
-                  const SizedBox(height: 16),
-                  ClipRRect(
-                    borderRadius: BorderRadius.circular(8),
-                    child:
-                        LinearProgressIndicator(value: progress, minHeight: 14),
-                  ),
-                  const SizedBox(height: 16),
-                  Text(
-                    _hint.isEmpty
-                        ? '喷泉码：凑够任意 ≈K 个线性无关符号即可解出，\n不必为特定分片重扫。'
-                        : _hint,
-                    textAlign: TextAlign.center,
-                    style: const TextStyle(fontSize: 13, color: Colors.white70),
-                  ),
-                  if (k > 0) ...[
-                    const SizedBox(height: 24),
-                    Text('${(progress * 100).toStringAsFixed(1)} %',
-                        textAlign: TextAlign.center,
-                        style: const TextStyle(
-                            fontSize: 32,
-                            fontWeight: FontWeight.bold,
-                            color: Colors.tealAccent)),
-                  ],
-                  if (_busy) ...[
-                    const SizedBox(height: 24),
-                    const Center(child: CircularProgressIndicator()),
-                  ],
-                ],
-              ),
+              child: _mode == _ScanMode.burst ? _buildBurstUI() : _buildLiveUI(),
             ),
           ),
         ],
       ),
+    );
+  }
+
+  Widget _buildLiveUI() {
+    final k = store.k;
+    final rank = store.rank;
+    final progress = k > 0 ? rank / k : 0.0;
+    return Column(
+      mainAxisAlignment: MainAxisAlignment.center,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Text(
+          k > 0 ? '解码 $rank / $k 块' : '对准发送端屏幕上的二维码…',
+          textAlign: TextAlign.center,
+          style: const TextStyle(fontSize: 20, fontWeight: FontWeight.bold),
+        ),
+        const SizedBox(height: 16),
+        ClipRRect(
+          borderRadius: BorderRadius.circular(8),
+          child: LinearProgressIndicator(value: progress, minHeight: 14),
+        ),
+        const SizedBox(height: 16),
+        if (k > 0) ...[
+          Text(
+            '${_rateKBs.toStringAsFixed(1)} KB/s  ·  ${_elapsedSec.toStringAsFixed(0)}s  ·  $_liveSymbols 帧',
+            textAlign: TextAlign.center,
+            style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w600, color: Colors.tealAccent),
+          ),
+          const SizedBox(height: 24),
+          Text('${(progress * 100).toStringAsFixed(1)} %',
+              textAlign: TextAlign.center,
+              style: const TextStyle(fontSize: 32, fontWeight: FontWeight.bold, color: Colors.tealAccent)),
+        ],
+        if (_hint.isNotEmpty) ...[
+          const SizedBox(height: 16),
+          Text(_hint, textAlign: TextAlign.center,
+              style: const TextStyle(fontSize: 13, color: Colors.white70)),
+        ],
+        if (_busy) ...[
+          const SizedBox(height: 24),
+          const Center(child: CircularProgressIndicator()),
+        ],
+      ],
+    );
+  }
+
+  Widget _buildBurstUI() {
+    return Column(
+      mainAxisAlignment: MainAxisAlignment.center,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        if (!_recording && !_busy) ...[
+          // 未录制状态
+          const Icon(Icons.fiber_manual_record, size: 64, color: Colors.redAccent),
+          const SizedBox(height: 16),
+          const Text('连拍模式：先录后解',
+              textAlign: TextAlign.center,
+              style: TextStyle(fontSize: 20, fontWeight: FontWeight.bold)),
+          const SizedBox(height: 8),
+          const Text('点「录制」后对准屏幕保持稳定 10-20 秒\n结束后自动批量解密处理',
+              textAlign: TextAlign.center,
+              style: TextStyle(fontSize: 14, color: Colors.white70)),
+          if (_burstBuffer.isNotEmpty) ...[
+            const SizedBox(height: 16),
+            Text('上次录制：${_burstBuffer.length} 帧待处理',
+                textAlign: TextAlign.center,
+                style: const TextStyle(fontSize: 14, color: Colors.orangeAccent)),
+          ],
+          const SizedBox(height: 24),
+          FilledButton.icon(
+            onPressed: _startRecording,
+            icon: const Icon(Icons.fiber_manual_record),
+            label: const Text('开始录制'),
+            style: FilledButton.styleFrom(
+                padding: const EdgeInsets.symmetric(vertical: 16),
+                backgroundColor: Colors.redAccent),
+          ),
+          if (_burstBuffer.isNotEmpty) ...[
+            const SizedBox(height: 12),
+            OutlinedButton.icon(
+              onPressed: _processBurst,
+              icon: const Icon(Icons.play_arrow),
+              label: Text('处理已录制的 ${_burstBuffer.length} 帧'),
+            ),
+          ],
+        ] else if (_recording) ...[
+          // 录制中
+          const Icon(Icons.fiber_manual_record, size: 64, color: Colors.red),
+          const SizedBox(height: 16),
+          Text('● 录制中 · ${_burstBuffer.length} 帧',
+              textAlign: TextAlign.center,
+              style: const TextStyle(fontSize: 22, fontWeight: FontWeight.bold, color: Colors.redAccent)),
+          const SizedBox(height: 8),
+          Text(_hint, textAlign: TextAlign.center,
+              style: const TextStyle(fontSize: 13, color: Colors.white70)),
+          const SizedBox(height: 24),
+          FilledButton.icon(
+            onPressed: _stopRecording,
+            icon: const Icon(Icons.stop),
+            label: const Text('停止录制并处理'),
+            style: FilledButton.styleFrom(padding: const EdgeInsets.symmetric(vertical: 16)),
+          ),
+        ] else if (_busy) ...[
+          // 处理中
+          const Center(child: CircularProgressIndicator()),
+          const SizedBox(height: 24),
+          Text('批量处理中…',
+              textAlign: TextAlign.center,
+              style: const TextStyle(fontSize: 20, fontWeight: FontWeight.bold)),
+          const SizedBox(height: 8),
+          Text(_hint, textAlign: TextAlign.center,
+              style: const TextStyle(fontSize: 13, color: Colors.white70)),
+          const SizedBox(height: 16),
+          if (store.k > 0) ...[
+            ClipRRect(
+              borderRadius: BorderRadius.circular(8),
+              child: LinearProgressIndicator(
+                value: store.progress, minHeight: 14),
+            ),
+            const SizedBox(height: 8),
+            Text('${store.rank} / ${store.k} 块 (${(store.progress * 100).toStringAsFixed(1)}%)',
+                textAlign: TextAlign.center,
+                style: const TextStyle(fontSize: 14, color: Colors.tealAccent)),
+          ],
+        ],
+      ],
     );
   }
 }
