@@ -26,7 +26,7 @@ from PIL import Image, ImageTk
 # ═══════════════════════════════════════════════════════════
 KEY          = b"0123456789abcdef0123456789abcdef"
 IV           = b"abcdef9876543210"
-SRC_FOLDER   = os.path.join(os.path.dirname(__file__), "bigtest")
+SRC_FOLDER   = os.path.join(os.path.dirname(__file__), "test500k")
 ECC          = ERROR_CORRECT_L
 QR_BORDER    = 1
 MAGIC        = 0xA3

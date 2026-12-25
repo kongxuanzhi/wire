@@ -39,3 +39,5 @@ sender/bigtest/
 *.log
 /tmp/
 third_party/
+# 本地工作日志与工具数据
+.workbuddy/

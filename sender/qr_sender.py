@@ -50,7 +50,7 @@ KEY = b"0123456789abcdef0123456789abcdef"   # 32 bytes
 IV  = b"abcdef9876543210"                   # 16 bytes
 
 # 待传输文件夹的绝对路径
-SRC_FOLDER = "/Users/faiyer/workspace/wirelesstrans/sender/bigtest"
+SRC_FOLDER = os.path.join(os.path.dirname(__file__), "test500k")
 
 # 单个源块字节大小。越大 → 单帧数据越多 → QR version 越高 → K 越小。
 # 参考（ECC L，byte mode）：bs=800→v24, bs=1000→v27, bs=1200→v30, bs=1500→v32。

@@ -146,17 +146,72 @@ struct SettingsView: View {
 struct ResultView: View {
     let files: [String: Data]
     @Environment(\.dismiss) var d
+    @State private var shareURLs: [URL] = []
+    @State private var showShare = false
+    @State private var exportHint = ""
+
     var body: some View {
         NavigationStack {
-            List(files.keys.sorted(), id: \.self) { n in
-                HStack {
-                    Image(systemName: "doc"); Text(n)
-                    Spacer(); Text(fmt(files[n]?.count ?? 0)).font(.caption).foregroundStyle(.secondary)
+            VStack(spacing: 0) {
+                List(files.keys.sorted(), id: \.self) { n in
+                    HStack {
+                        Image(systemName: "doc"); Text(n)
+                        Spacer(); Text(fmt(files[n]?.count ?? 0)).font(.caption).foregroundStyle(.secondary)
+                    }
                 }
+                if !exportHint.isEmpty {
+                    Text(exportHint).font(.caption).foregroundStyle(.green).padding(8)
+                }
+                Button {
+                    exportFiles()
+                } label: {
+                    Label("导出到「文件」App / 分享", systemImage: "square.and.arrow.up")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent)
+                .padding(12)
             }
             .navigationTitle("\(files.count) 个文件").navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { d() } } }
+            .sheet(isPresented: $showShare) { ShareSheet(items: shareURLs) }
         }
     }
+
+    /// 把还原的文件按原目录结构写入 Documents/导出/，并弹出系统分享面板。
+    private func exportFiles() {
+        let fm = FileManager.default
+        let docs = fm.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        let outDir = docs.appendingPathComponent("导出", isDirectory: true)
+        try? fm.createDirectory(at: outDir, withIntermediateDirectories: true)
+
+        var urls: [URL] = []
+        for (name, data) in files.sorted(by: { $0.key < $1.key }) {
+            let clean = name.replacingOccurrences(of: "^\\./", with: "", options: .regularExpression)
+            guard !clean.isEmpty else { continue }
+            let dest = outDir.appendingPathComponent(clean)
+            try? fm.createDirectory(at: dest.deletingLastPathComponent(), withIntermediateDirectories: true)
+            do {
+                try data.write(to: dest)
+                urls.append(dest)
+            } catch {
+                exportHint = "写入失败: \(error.localizedDescription)"
+            }
+        }
+        shareURLs = urls
+        exportHint = "已写入「文件」App → 我的 iPhone → receiver2 → 导出（\(urls.count) 个文件）"
+        showShare = true
+    }
+
     func fmt(_ n: Int) -> String { n < 1024 ? "\(n)B" : n < 1048576 ? String(format: "%.1fK", Double(n)/1024) : String(format: "%.1fM", Double(n)/1048576) }
+}
+
+/// 包装 UIActivityViewController，支持「存储到文件」/ 微信 / AirDrop 等系统分享。
+struct ShareSheet: UIViewControllerRepresentable {
+    let items: [Any]
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        let vc = UIActivityViewController(activityItems: items, applicationActivities: nil)
+        vc.popoverPresentationController?.sourceView = UIView()
+        return vc
+    }
+    func updateUIViewController(_ vc: UIActivityViewController, context: Context) {}
 }
