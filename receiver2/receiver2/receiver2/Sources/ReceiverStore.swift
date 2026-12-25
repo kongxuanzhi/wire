@@ -35,12 +35,19 @@ final class ReceiverStore: ObservableObject {
     private var buf = Data()
     private var bufCount = 0
 
+    /// 还原文件落盘目录（可在「文件」App → 我的 iPhone → receiver2 → 导出 中直接看到）
+    private var exportDir: URL {
+        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("导出", isDirectory: true)
+    }
+
     init() {
         let base = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("aircache2")
         try? FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
         metaURL = base.appendingPathComponent("meta.json")
         symURL  = base.appendingPathComponent("symbols.bin")
+        loadPersisted()
     }
 
     var k: Int { decoder.k }
@@ -83,7 +90,49 @@ final class ReceiverStore: ObservableObject {
         let tar = try CryptoService.gunzip(tarGz)
         let files = CryptoService.untar(tar)
         restoredFiles = files
+        _ = persistFiles(files)   // 接收完成立即落盘，App 重启后仍可导出
         return files
+    }
+
+    /// 把还原的文件按原目录结构写入 Documents/导出/，返回文件 URL 列表。
+    @discardableResult
+    func persistFiles(_ files: [String: Data]) -> [URL] {
+        let fm = FileManager.default
+        try? fm.createDirectory(at: exportDir, withIntermediateDirectories: true)
+        var urls: [URL] = []
+        for (name, data) in files.sorted(by: { $0.key < $1.key }) {
+            let clean = name.replacingOccurrences(of: "^\\./", with: "", options: .regularExpression)
+            guard !clean.isEmpty else { continue }
+            let dest = exportDir.appendingPathComponent(clean)
+            try? fm.createDirectory(at: dest.deletingLastPathComponent(), withIntermediateDirectories: true)
+            do { try data.write(to: dest); urls.append(dest) } catch { }
+        }
+        return urls
+    }
+
+    /// 从 Documents/导出/ 读回已落盘的文件，供 App 重启后显示与导出。
+    func loadPersisted() {
+        let fm = FileManager.default
+        guard let e = fm.enumerator(at: exportDir, includingPropertiesForKeys: [.isRegularFileKey]) else { return }
+        var out = [String: Data]()
+        for case let url as URL in e {
+            guard let vals = try? url.resourceValues(forKeys: [.isRegularFileKey]), vals.isRegularFile == true else { continue }
+            let rel = String(url.path.dropFirst(exportDir.path.count + 1))
+            if let d = try? Data(contentsOf: url), !rel.isEmpty { out[rel] = d }
+        }
+        if !out.isEmpty { restoredFiles = out }
+    }
+
+    /// 已落盘文件的 URL（用于系统分享面板）。
+    func exportedURLs() -> [URL] {
+        let fm = FileManager.default
+        guard let e = fm.enumerator(at: exportDir, includingPropertiesForKeys: [.isRegularFileKey]) else { return [] }
+        var urls: [URL] = []
+        for case let url as URL in e {
+            guard let vals = try? url.resourceValues(forKeys: [.isRegularFileKey]), vals.isRegularFile == true else { continue }
+            urls.append(url)
+        }
+        return urls.sorted { $0.lastPathComponent < $1.lastPathComponent }
     }
 
     func clear() {

@@ -73,7 +73,7 @@ final class ScannerViewModel: NSObject, ObservableObject, AVCaptureVideoDataOutp
 
         DispatchQueue.main.async {
             self.startTime = Date(); self.lastFps = Date()
-            self.seenSeqs.removeAll(); self.store.clear()
+            self.seenSeqs.removeAll(); self.store.clear(); self.store.loadPersisted()
             self.error = nil
         }
         session.startRunning()

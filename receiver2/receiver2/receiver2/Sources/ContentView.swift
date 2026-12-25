@@ -7,6 +7,8 @@ struct ContentView: View {
     @AppStorage("qr_iv")  private var iv  = "abcdef9876543210"
     @State private var showSettings = false
     @State private var showResult = false
+    @State private var showShare = false
+    @State private var shareURLs: [URL] = []
 
     var body: some View {
         NavigationStack {
@@ -27,8 +29,15 @@ struct ContentView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .navigationBarTrailing) { Button { showSettings = true } label: { Image(systemName: "gearshape") } } }
             .sheet(isPresented: $showSettings) { SettingsView(key: $key, iv: $iv) }
-            .sheet(isPresented: $showResult) { ResultView(files: vm.store.restoredFiles) }
+            .sheet(isPresented: $showResult) { ResultView(files: vm.store.restoredFiles, onExport: openShare) }
+            .sheet(isPresented: $showShare) { ShareSheet(items: shareURLs) }
         }
+    }
+
+    /// 弹出系统分享面板（文件已落盘到 Documents/导出/，也可直接在「文件」App 查看）
+    private func openShare() {
+        shareURLs = vm.store.exportedURLs()
+        showShare = true
     }
 
     private var placeholder: some View {
@@ -83,8 +92,10 @@ struct ContentView: View {
                 .clipShape(RoundedRectangle(cornerRadius: 8))
             }
             if !vm.store.hint.isEmpty { Text(vm.store.hint).font(.caption).foregroundStyle(vm.store.hint.hasPrefix("完成") ? .green : .orange) }
-            if vm.store.isComplete && !vm.store.restoredFiles.isEmpty {
+            if !vm.store.restoredFiles.isEmpty {
                 Button { showResult = true } label: { Label("查看文件 (\(vm.store.restoredFiles.count))", systemImage: "folder").frame(maxWidth: .infinity) }.buttonStyle(.borderedProminent)
+                Button { openShare() } label: { Label("导出到「文件」App / 分享", systemImage: "square.and.arrow.up").frame(maxWidth: .infinity) }.buttonStyle(.bordered)
+                Text("已保存至「文件」App → 我的 iPhone → receiver2 → 导出").font(.caption2).foregroundStyle(.secondary)
             }
             Button(role: .destructive) {
                 vm.store.clear(); vm.seenSeqs.removeAll(); vm.frameCount = 0; vm.fps = 0; vm.elapsed = 0; vm.rateKBs = 0
@@ -145,10 +156,8 @@ struct SettingsView: View {
 
 struct ResultView: View {
     let files: [String: Data]
+    let onExport: () -> Void
     @Environment(\.dismiss) var d
-    @State private var shareURLs: [URL] = []
-    @State private var showShare = false
-    @State private var exportHint = ""
 
     var body: some View {
         NavigationStack {
@@ -159,12 +168,7 @@ struct ResultView: View {
                         Spacer(); Text(fmt(files[n]?.count ?? 0)).font(.caption).foregroundStyle(.secondary)
                     }
                 }
-                if !exportHint.isEmpty {
-                    Text(exportHint).font(.caption).foregroundStyle(.green).padding(8)
-                }
-                Button {
-                    exportFiles()
-                } label: {
+                Button { onExport() } label: {
                     Label("导出到「文件」App / 分享", systemImage: "square.and.arrow.up")
                         .frame(maxWidth: .infinity)
                 }
@@ -173,33 +177,7 @@ struct ResultView: View {
             }
             .navigationTitle("\(files.count) 个文件").navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { d() } } }
-            .sheet(isPresented: $showShare) { ShareSheet(items: shareURLs) }
         }
-    }
-
-    /// 把还原的文件按原目录结构写入 Documents/导出/，并弹出系统分享面板。
-    private func exportFiles() {
-        let fm = FileManager.default
-        let docs = fm.urls(for: .documentDirectory, in: .userDomainMask)[0]
-        let outDir = docs.appendingPathComponent("导出", isDirectory: true)
-        try? fm.createDirectory(at: outDir, withIntermediateDirectories: true)
-
-        var urls: [URL] = []
-        for (name, data) in files.sorted(by: { $0.key < $1.key }) {
-            let clean = name.replacingOccurrences(of: "^\\./", with: "", options: .regularExpression)
-            guard !clean.isEmpty else { continue }
-            let dest = outDir.appendingPathComponent(clean)
-            try? fm.createDirectory(at: dest.deletingLastPathComponent(), withIntermediateDirectories: true)
-            do {
-                try data.write(to: dest)
-                urls.append(dest)
-            } catch {
-                exportHint = "写入失败: \(error.localizedDescription)"
-            }
-        }
-        shareURLs = urls
-        exportHint = "已写入「文件」App → 我的 iPhone → receiver2 → 导出（\(urls.count) 个文件）"
-        showShare = true
     }
 
     func fmt(_ n: Int) -> String { n < 1024 ? "\(n)B" : n < 1048576 ? String(format: "%.1fK", Double(n)/1024) : String(format: "%.1fM", Double(n)/1048576) }
