@@ -36,7 +36,12 @@ struct ContentView: View {
 
     /// 弹出系统分享面板（文件已落盘到 Documents/导出/，也可直接在「文件」App 查看）
     private func openShare() {
-        shareURLs = vm.store.exportedURLs()
+        let urls = vm.store.exportedURLs()
+        guard !urls.isEmpty else {
+            vm.store.hint = "暂无已接收文件，请先扫二维码接收"
+            return
+        }
+        shareURLs = urls
         showShare = true
     }
 
@@ -92,9 +97,10 @@ struct ContentView: View {
                 .clipShape(RoundedRectangle(cornerRadius: 8))
             }
             if !vm.store.hint.isEmpty { Text(vm.store.hint).font(.caption).foregroundStyle(vm.store.hint.hasPrefix("完成") ? .green : .orange) }
+            // 导出/分享按钮常驻，未接收时点击给出提示；接收完成即自动落盘
+            Button { openShare() } label: { Label("导出 / 分享文件", systemImage: "square.and.arrow.up").frame(maxWidth: .infinity) }.buttonStyle(.bordered)
             if !vm.store.restoredFiles.isEmpty {
                 Button { showResult = true } label: { Label("查看文件 (\(vm.store.restoredFiles.count))", systemImage: "folder").frame(maxWidth: .infinity) }.buttonStyle(.borderedProminent)
-                Button { openShare() } label: { Label("导出到「文件」App / 分享", systemImage: "square.and.arrow.up").frame(maxWidth: .infinity) }.buttonStyle(.bordered)
                 Text("已保存至「文件」App → 我的 iPhone → receiver2 → 导出").font(.caption2).foregroundStyle(.secondary)
             }
             Button(role: .destructive) {
