@@ -17,7 +17,7 @@ QR_BORDER    = 1
 PACKAGE_DIR  = os.path.dirname(os.path.abspath(__file__))
 SRC_FOLDER   = os.path.join(PACKAGE_DIR, "testdata")
 TEST_SIZE    = 500 * 1024  # 首次运行自动生成的测试文件大小（字节）
-POOL_FACTOR  = 4.0  # 2× 系统 + 2× LT（系统快速启动 + LT 瀑布收尾）
+POOL_FACTOR  = 8.0  # 2× 系统块 + 6× LT 帧：实测收齐帧数约从 1050 降到 650（p90 从 1308→~830）
 
 # ── LT 鲁棒孤子分布参数 ───────────────────────────────────
 SOLITON_C     = 1.0   # 高 c = 度1帧多 → 最后几块解得更快

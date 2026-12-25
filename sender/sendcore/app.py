@@ -5,6 +5,8 @@ import random
 import sys
 import tkinter as tk
 
+from collections import OrderedDict
+
 from PIL import Image, ImageTk
 
 from . import config
@@ -85,12 +87,8 @@ class QRSenderApp:
         if use_grid:
             print(f"网格: {_grid_cols}×{_grid_rows} = {grid_n} 码/帧  ≈ {bs * grid_n}B/帧")
 
-        raw_frames = [
-            make_frame(encoder, seq, len(self._blob), session_id, self._hash4, config.KEY, config.IV)
-            for seq in range(pool_size)
-        ]
-
-        max_ver = probe_version(raw_frames[0])
+        first = make_frame(encoder, 0, len(self._blob), session_id, self._hash4, config.KEY, config.IV)
+        max_ver = probe_version(first)
         modules = 17 + 4 * max_ver
         single_px = (modules + 2 * config.QR_BORDER) * module_px
 
@@ -105,16 +103,13 @@ class QRSenderApp:
         else:
             self.root.geometry(f"{single_px + 40}x{single_px + 70}")
 
-        print(f"QR v{max_ver} {modules}×{modules}模块 {single_px}×{single_px}px  预渲染…")
+        print(f"QR v{max_ver} {modules}×{modules}模块 {single_px}×{single_px}px  按需渲染（即时出码）")
 
-        self._pil_images = []
-        photos = []
-        for data in raw_frames:
-            img = make_qr_image(data, max_ver, module_px)
-            self._pil_images.append(img)
-            if not use_grid:
-                photos.append(ImageTk.PhotoImage(img))
-
+        self._img_cache = OrderedDict()   # seq -> PIL.Image，LRU 缓存
+        self._cache_limit = 160
+        self._cur_seq = -1
+        self._cur_photo = None
+        self._module_px = module_px
         if use_grid:
             self._qr_w, self._qr_h = single_px, single_px
             self._grid_bg = Image.new('RGB', (single_px * _grid_cols, single_px * _grid_rows), 'white')
@@ -130,13 +125,29 @@ class QRSenderApp:
         self._modules = modules
         self._max_ver = max_ver
         self._pool_size = pool_size
-        self._photos = photos
+        self._photos = None
         self._order = list(range(pool_size))
         self._shown = 0
 
-        est = k * 1.15 / (1000.0 / scan_delay) / (grid_n if use_grid else 1)
-        print(f"30fps 手机检测 ≈ {est:.0f}s 收齐  |  Esc=退出  1-{len(config.QR_PROFILES)}=切单码档位")
+        # 按需渲染后有效帧间隔 = max(刷新间隔, 单帧渲染耗时)
+        eff_ms = max(scan_delay, 115.0)
+        est = k * 1.8 / (1000.0 / eff_ms) / (grid_n if use_grid else 1)
+        print(f"手机检测 ≈ {est:.0f}s 收齐  |  Esc=退出  1-{len(config.QR_PROFILES)}=切单码档位")
         self._start_ticking()
+
+    def _frame_image(self, seq):
+        """按需生成并缓存单帧 QR 图（首次显示该帧时才渲染）。"""
+        img = self._img_cache.get(seq)
+        if img is not None:
+            self._img_cache.move_to_end(seq)
+            return img
+        b64 = make_frame(self._encoder, seq, len(self._blob), self._session_id,
+                         self._hash4, config.KEY, config.IV)
+        img = make_qr_image(b64, self._max_ver, self._module_px)
+        self._img_cache[seq] = img
+        if len(self._img_cache) > self._cache_limit:
+            self._img_cache.popitem(last=False)
+        return img
 
     def _start_ticking(self):
         if self._tick_id is not None:
@@ -241,6 +252,8 @@ class QRSenderApp:
     def _tick(self, _unused=0):
         if not self.root.winfo_exists():
             return
+        import time as _time
+        _t0 = _time.perf_counter()
 
         if self._retransmit_frames:
             photo = self._retransmit_frames[self._retransmit_idx]
@@ -257,7 +270,7 @@ class QRSenderApp:
             for i in range(self._grid_n):
                 idx = self._order[i % self._pool_size]
                 r, c = divmod(i, self._grid_cols)
-                tiled.paste(self._pil_images[idx], (c * self._qr_w, r * self._qr_h))
+                tiled.paste(self._frame_image(idx), (c * self._qr_w, r * self._qr_h))
             photo = ImageTk.PhotoImage(tiled)
             self.qr_label.configure(image=photo)
             self.qr_label.image = photo
@@ -265,8 +278,11 @@ class QRSenderApp:
         else:
             idx = self._order[0]
             self._shown += 1
-            self.qr_label.configure(image=self._photos[idx])
-            self.qr_label.image = self._photos[idx]
+            if idx != self._cur_seq or self._cur_photo is None:
+                self._cur_photo = ImageTk.PhotoImage(self._frame_image(idx))
+                self._cur_seq = idx
+            self.qr_label.configure(image=self._cur_photo)
+            self.qr_label.image = self._cur_photo
 
         profiles_str = "  ".join(
             f"[{i+1}]{config.QR_PROFILES[i][0]}" if i != self._profile_idx
@@ -281,7 +297,10 @@ class QRSenderApp:
                  f"session:0x{self._session_id:04X}  MD5:{self._full_md5[:8]}…  "
                  f"|  {profiles_str}"
         )
-        self._tick_id = self.root.after(self._scan_delay, lambda: self._tick(0))
+        # 渲染耗时可计入帧间隔：本帧渲染花了 t ms，则只再等 (scan_delay - t) ms
+        spent = (_time.perf_counter() - _t0) * 1000.0
+        delay_ms = max(2, int(self._scan_delay - spent))
+        self._tick_id = self.root.after(delay_ms, lambda: self._tick(0))
 
 
 # 网格模式状态（由 g 键切换）
