@@ -40,17 +40,16 @@ def check_deps():
 
 
 def ensure_testdata(src):
-    """若默认 testdata 不存在或为空，自动生成 500KB 随机文件，保证开箱即跑。"""
-    if os.path.isdir(src) and any(
-        os.path.isfile(os.path.join(r, f))
-        for r, _, fs in os.walk(src) for f in fs
-    ):
-        return
+    """默认 testdata 缺文件时自动补齐 500KB 与 50KB 随机测试文件，保证开箱即跑。"""
     os.makedirs(src, exist_ok=True)
-    payload = os.path.join(src, "payload.bin")
-    with open(payload, "wb") as f:
-        f.write(os.urandom(config.TEST_SIZE))
-    print(f"已自动生成测试文件: {payload} ({config.TEST_SIZE:,} B)")
+    for name, size in (("payload.bin", config.TEST_SIZE),
+                       ("payload_50k.bin", config.TEST_SIZE_SMALL)):
+        path = os.path.join(src, name)
+        if os.path.isfile(path) and os.path.getsize(path) > 0:
+            continue
+        with open(path, "wb") as f:
+            f.write(os.urandom(size))
+        print(f"已自动生成测试文件: {path} ({size:,} B)")
 
 
 def self_check(src):
