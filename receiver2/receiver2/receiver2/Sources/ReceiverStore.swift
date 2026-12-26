@@ -35,18 +35,22 @@ final class ReceiverStore: ObservableObject {
     private var buf = Data()
     private var bufCount = 0
 
-    /// 还原文件落盘目录（可在「文件」App → 我的 iPhone → receiver2 → 导出 中直接看到）
+    /// 接收文件直接保存到 Documents/（开启文件共享后即「文件」App → 我的 iPhone → receiver2）
     private var exportDir: URL {
         FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("导出", isDirectory: true)
     }
 
     init() {
-        let base = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("aircache2")
+        // 解码分片缓存放 Application Support（不暴露给「文件」App，避免和接收文件混在一起）
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("aircache2", isDirectory: true)
         try? FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
         metaURL = base.appendingPathComponent("meta.json")
         symURL  = base.appendingPathComponent("symbols.bin")
+        // 清理旧版本留在 Documents 里的解码缓存，避免出现在「文件」App
+        let oldCache = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("aircache2", isDirectory: true)
+        try? FileManager.default.removeItem(at: oldCache)
         loadPersisted()
     }
 
@@ -94,7 +98,7 @@ final class ReceiverStore: ObservableObject {
         return files
     }
 
-    /// 把还原的文件按原目录结构写入 Documents/导出/，返回文件 URL 列表。
+    /// 把还原的文件按原目录结构直接写入 Documents/（文件 App 中即可看到），返回文件 URL 列表。
     @discardableResult
     func persistFiles(_ files: [String: Data]) -> [URL] {
         let fm = FileManager.default
@@ -110,7 +114,7 @@ final class ReceiverStore: ObservableObject {
         return urls
     }
 
-    /// 从 Documents/导出/ 读回已落盘的文件，供 App 重启后显示与导出。
+    /// 从 Documents/ 读回已保存的接收文件，供 App 重启后仍显示路径与文件列表。
     func loadPersisted() {
         let fm = FileManager.default
         guard let e = fm.enumerator(at: exportDir, includingPropertiesForKeys: [.isRegularFileKey]) else { return }
@@ -123,18 +127,6 @@ final class ReceiverStore: ObservableObject {
         if !out.isEmpty { restoredFiles = out }
     }
 
-    /// 已落盘文件的 URL（用于系统分享面板）。
-    func exportedURLs() -> [URL] {
-        let fm = FileManager.default
-        guard let e = fm.enumerator(at: exportDir, includingPropertiesForKeys: [.isRegularFileKey]) else { return [] }
-        var urls: [URL] = []
-        for case let url as URL in e {
-            guard let vals = try? url.resourceValues(forKeys: [.isRegularFileKey]), vals.isRegularFile == true else { continue }
-            urls.append(url)
-        }
-        return urls.sorted { $0.lastPathComponent < $1.lastPathComponent }
-    }
-
     func clear() {
         decoder.reset()
         buf.removeAll(); bufCount = 0
@@ -142,7 +134,8 @@ final class ReceiverStore: ObservableObject {
             try? FileManager.default.removeItem(at: base)
             try? FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
         }
-        restoredFiles.removeAll(); hint = ""
+        // 只清解码缓存；已保存到 Documents 的接收文件与文件列表保留
+        hint = ""
     }
 }
 

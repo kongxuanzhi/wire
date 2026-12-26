@@ -128,7 +128,7 @@ final class ScannerViewModel: NSObject, ObservableObject, AVCaptureVideoDataOutp
             session.stopRunning(); isScanning = false
             dq.async {
                 if let files = try? self.store.finalize() {
-                    DispatchQueue.main.async { self.store.restoredFiles = files; self.store.hint = "完成: \(files.count) 个文件" }
+                    DispatchQueue.main.async { self.store.restoredFiles = files; self.store.hint = "完成: \(files.count) 个文件，已自动保存到「文件」App" }
                 }
             }
         }
