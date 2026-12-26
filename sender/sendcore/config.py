@@ -12,12 +12,12 @@ ECC          = ERROR_CORRECT_L                       # 纠错级别 L(7%)，换�
 QR_BORDER    = 1
 
 # ── 待传输内容 ────────────────────────────────────────────
-# 默认用包内自带 testdata（首次运行自动生成 500KB + 50KB 测试文件），拷走整个 sendcore/ 目录即可运行；
-# 也可用 --src 指向任意文件夹，或改这里写死路径。
+# 默认用包内自带 testdata（只发 50KB 测试文件，首次运行自动生成），拷走整个 sendcore/ 目录即可运行；
+# 500KB 大文件测试用 --src testdata_500k；也可用 --src 指向任意文件夹，或改这里写死路径。
 PACKAGE_DIR  = os.path.dirname(os.path.abspath(__file__))
 SRC_FOLDER   = os.path.join(PACKAGE_DIR, "testdata")
-TEST_SIZE       = 500 * 1024  # 首次运行自动生成的测试文件大小（字节）
-TEST_SIZE_SMALL = 50 * 1024   # 另附一个 50KB 小测试文件，便于测小文件/混合大小传输
+TEST_FILE    = "payload_50k.bin"   # 默认 testdata 里的测试文件名
+TEST_SIZE    = 50 * 1024           # 首次运行自动生成的测试文件大小（字节，50KB）
 POOL_FACTOR  = 8.0  # 2× 系统块 + 6× LT 帧：实测收齐帧数约从 1050 降到 650（p90 从 1308→~830）
 
 # ── LT 鲁棒孤子分布参数 ───────────────────────────────────

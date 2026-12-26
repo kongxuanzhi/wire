@@ -16,14 +16,16 @@ sendcore/
 ├── install_offline.sh      无网安装依赖
 ├── download_wheels.sh      联网机器下载目标平台 whl
 ├── run.sh / run.bat        一键启动
-└── testdata/               默认传输目录（首次运行自动生成 500KB + 50KB 测试文件）
+└── testdata/               默认传输目录（只发 1 个 50KB 测试文件，首次运行自动生成）
+└── testdata_500k/          500KB 大文件测试目录（--src testdata_500k 可选）
 ```
 
 ## 快速开始（有网 / 已装依赖）
 
 ```bash
 cd sendcore
-bash run.sh                      # 默认传 testdata/（首次自动建 500KB + 50KB 测试文件）
+bash run.sh                      # 默认只发 testdata/ 里的 50KB 测试文件
+bash run.sh --src testdata_500k  # 改发 500KB 大文件测试
 bash run.sh --src /path/to/dir   # 传指定文件夹
 bash run.sh --self-check         # 无窗口全链路自检（不弹窗，验证能否运行）
 bash run.sh --profile 2          # 指定 QR 档位 1-5
