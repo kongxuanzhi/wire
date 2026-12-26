@@ -1,3 +1,4 @@
+import Compression
 import Foundation
 
 // AES-CBC / MD5 via CommonCrypto (BridgingHeader.h: #import <CommonCrypto/CommonCrypto.h>)
@@ -31,8 +32,64 @@ enum CryptoService {
         return d.map { String(format: "%02x", $0) }.joined()
     }
 
+    /// 解压发送端 Python tarfile 生成的 gzip(.tar.gz)。
+    /// 注意：`NSData.decompressed(using: .zlib)` 只能解 zlib 流，直接喂 gzip 会报 5377；
+    /// 这里按 RFC 1952 去掉 gzip 头尾，再用 Compression 框架的 COMPRESSION_ZLIB 解 raw deflate。
     static func gunzip(_ data: Data) throws -> Data {
-        return try (data as NSData).decompressed(using: .zlib) as Data
+        let bytes = [UInt8](data)
+        guard bytes.count >= 18, bytes[0] == 0x1f, bytes[1] == 0x8b, bytes[2] == 0x08 else {
+            // 兼容纯 zlib 流输入
+            return try (data as NSData).decompressed(using: .zlib) as Data
+        }
+        var o = 10   // 固定 10 字节头
+        let flg = bytes[3]
+        if flg & 0x04 != 0 {   // FEXTRA
+            guard o + 2 <= bytes.count else { throw CryptoError.gunzipFailed }
+            let xlen = Int(bytes[o]) | (Int(bytes[o + 1]) << 8)
+            o += 2 + xlen
+        }
+        if flg & 0x08 != 0 {   // FNAME
+            while o < bytes.count, bytes[o] != 0 { o += 1 }
+            o += 1
+        }
+        if flg & 0x10 != 0 {   // FCOMMENT
+            while o < bytes.count, bytes[o] != 0 { o += 1 }
+            o += 1
+        }
+        if flg & 0x02 != 0 { o += 2 }   // FHCRC
+        guard o < bytes.count - 8 else { throw CryptoError.gunzipFailed }
+        let raw = Array(bytes[o..<(bytes.count - 8)])   // 去掉 8 字节 CRC32 + ISIZE
+        guard let out = inflateRaw(raw) else { throw CryptoError.gunzipFailed }
+        return Data(out)
+    }
+
+    /// Compression 框架解 raw deflate（COMPRESSION_ZLIB 在流式 API 下按 raw deflate 处理）。
+    private static func inflateRaw(_ input: [UInt8]) -> [UInt8]? {
+        let stp = UnsafeMutablePointer<compression_stream>.allocate(capacity: 1)
+        defer { stp.deallocate() }
+        guard compression_stream_init(stp, COMPRESSION_STREAM_DECODE, COMPRESSION_ZLIB) == COMPRESSION_STATUS_OK else { return nil }
+        defer { compression_stream_destroy(stp) }
+        let chunk = 64 * 1024
+        let buf = UnsafeMutablePointer<UInt8>.allocate(capacity: chunk)
+        defer { buf.deallocate() }
+        var out = [UInt8]()
+        var ok = false
+        input.withUnsafeBufferPointer { sp in
+            guard let base = sp.baseAddress else { ok = input.isEmpty; return }
+            stp.pointee.src_ptr = base
+            stp.pointee.src_size = sp.count
+            while true {
+                stp.pointee.dst_ptr = buf
+                stp.pointee.dst_size = chunk
+                let s = compression_stream_process(stp, Int32(COMPRESSION_STREAM_FINALIZE.rawValue))
+                let produced = chunk - stp.pointee.dst_size
+                if produced > 0 { out.append(contentsOf: UnsafeBufferPointer(start: buf, count: produced)) }
+                if s == COMPRESSION_STATUS_END { ok = true; break }
+                if s != COMPRESSION_STATUS_OK { break }
+                if stp.pointee.src_size == 0 && produced == 0 { break }
+            }
+        }
+        return ok ? out : nil
     }
 
     /// 从 CIQRCodeDescriptor.errorCorrectedPayload 提取纯数据字节。
@@ -89,7 +146,7 @@ enum CryptoService {
     }
 }
 
-enum CryptoError: Error { case badKey, badIV, decryptFailed }
+enum CryptoError: Error { case badKey, badIV, decryptFailed, gunzipFailed }
 
 // MARK: - CommonCrypto bridge
 

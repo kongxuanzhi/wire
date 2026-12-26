@@ -118,7 +118,6 @@ final class ReceiverStore: ObservableObject {
         let tarGz = Data(decoder.assemble())
         let tar = try CryptoService.gunzip(tarGz)
         let files = CryptoService.untar(tar)
-        restoredFiles = files
         _ = persistFiles(files)   // 接收完成立即按次建文件夹落盘，并写入历史记录
         return files
     }
@@ -140,9 +139,12 @@ final class ReceiverStore: ObservableObject {
             }
         }
         let rec = ReceiveRecord(id: UUID(), date: Date(), folder: dir.lastPathComponent, files: infos)
-        history.insert(rec, at: 0)
-        if history.count > 100 { history = Array(history.prefix(100)) }
-        saveHistory()
+        // persistFiles 在后台队列调用，@Published history 与 history.json 必须回到主线程更新
+        DispatchQueue.main.async {
+            self.history.insert(rec, at: 0)
+            if self.history.count > 100 { self.history = Array(self.history.prefix(100)) }
+            self.saveHistory()
+        }
         return rec
     }
 
