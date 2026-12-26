@@ -23,19 +23,38 @@ struct Payload {
 }
 enum PayloadError: Error { case invalid }
 
+// MARK: - 历史接收记录
+
+struct ReceivedFileInfo: Codable, Hashable, Identifiable {
+    var id: String { name }
+    let name: String
+    let size: Int
+}
+
+struct ReceiveRecord: Codable, Hashable, Identifiable {
+    let id: UUID
+    let date: Date
+    let folder: String              // 相对 Documents 的子文件夹名
+    let files: [ReceivedFileInfo]
+
+    var totalSize: Int { files.reduce(0) { $0 + $1.size } }
+}
+
 // MARK: - ReceiverStore
 
 final class ReceiverStore: ObservableObject {
     let decoder = LTDecoder()
     @Published var restoredFiles = [String: Data]()
+    @Published var history = [ReceiveRecord]()
     @Published var hint = ""
 
     private var metaURL: URL?
     private var symURL: URL?
+    private var historyURL: URL
     private var buf = Data()
     private var bufCount = 0
 
-    /// 接收文件直接保存到 Documents/（开启文件共享后即「文件」App → 我的 iPhone → receiver2）
+    /// 接收文件按次保存到 Documents/接收_<时间>/（「文件」App → 我的 iPhone → receiver2 可见）
     private var exportDir: URL {
         FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
     }
@@ -47,9 +66,15 @@ final class ReceiverStore: ObservableObject {
         try? FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
         metaURL = base.appendingPathComponent("meta.json")
         symURL  = base.appendingPathComponent("symbols.bin")
+
+        // 历史记录元数据单独存放，不受「清空解码缓存」影响
+        let metaDir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("receiver2", isDirectory: true)
+        try? FileManager.default.createDirectory(at: metaDir, withIntermediateDirectories: true)
+        historyURL = metaDir.appendingPathComponent("history.json")
+
         // 清理旧版本留在 Documents 里的解码缓存，避免出现在「文件」App
-        let oldCache = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("aircache2", isDirectory: true)
+        let oldCache = exportDir.appendingPathComponent("aircache2", isDirectory: true)
         try? FileManager.default.removeItem(at: oldCache)
         loadPersisted()
     }
@@ -94,37 +119,126 @@ final class ReceiverStore: ObservableObject {
         let tar = try CryptoService.gunzip(tarGz)
         let files = CryptoService.untar(tar)
         restoredFiles = files
-        _ = persistFiles(files)   // 接收完成立即落盘，App 重启后仍可导出
+        _ = persistFiles(files)   // 接收完成立即按次建文件夹落盘，并写入历史记录
         return files
     }
 
-    /// 把还原的文件按原目录结构直接写入 Documents/（文件 App 中即可看到），返回文件 URL 列表。
+    /// 把还原的文件写入 Documents/接收_<时间>/ 子目录，并追加一条历史记录。
     @discardableResult
-    func persistFiles(_ files: [String: Data]) -> [URL] {
+    func persistFiles(_ files: [String: Data]) -> ReceiveRecord? {
         let fm = FileManager.default
-        try? fm.createDirectory(at: exportDir, withIntermediateDirectories: true)
-        var urls: [URL] = []
+        let dir = makeUniqueFolder()
+        try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        var infos: [ReceivedFileInfo] = []
         for (name, data) in files.sorted(by: { $0.key < $1.key }) {
             let clean = name.replacingOccurrences(of: "^\\./", with: "", options: .regularExpression)
-            guard !clean.isEmpty else { continue }
-            let dest = exportDir.appendingPathComponent(clean)
+            guard !clean.isEmpty, !clean.contains("..") else { continue }
+            let dest = dir.appendingPathComponent(clean)
             try? fm.createDirectory(at: dest.deletingLastPathComponent(), withIntermediateDirectories: true)
-            do { try data.write(to: dest); urls.append(dest) } catch { }
+            if (try? data.write(to: dest)) != nil {
+                infos.append(ReceivedFileInfo(name: clean, size: data.count))
+            }
         }
-        return urls
+        let rec = ReceiveRecord(id: UUID(), date: Date(), folder: dir.lastPathComponent, files: infos)
+        history.insert(rec, at: 0)
+        if history.count > 100 { history = Array(history.prefix(100)) }
+        saveHistory()
+        return rec
     }
 
-    /// 从 Documents/ 读回已保存的接收文件，供 App 重启后仍显示路径与文件列表。
+    /// 某条历史记录对应的磁盘文件夹 URL。
+    func folderURL(for record: ReceiveRecord) -> URL {
+        exportDir.appendingPathComponent(record.folder, isDirectory: true)
+    }
+
+    /// 删除一条历史记录及对应文件夹。
+    func deleteRecord(_ record: ReceiveRecord) {
+        try? FileManager.default.removeItem(at: folderURL(for: record))
+        history.removeAll { $0.id == record.id }
+        saveHistory()
+        if let first = history.first { restoredFiles = readFiles(folder: first.folder) } else { restoredFiles = [:] }
+    }
+
+    /// 从历史记录与磁盘恢复（App 重启后仍可看到历史与最近一次结果）。
     func loadPersisted() {
+        loadHistory()
+        if history.isEmpty { migrateLegacyDocuments() }
+        if let first = history.first { restoredFiles = readFiles(folder: first.folder) }
+    }
+
+    private func makeUniqueFolder() -> URL {
+        let df = DateFormatter()
+        df.locale = Locale(identifier: "en_US_POSIX")
+        df.dateFormat = "yyyy-MM-dd_HH-mm-ss"
+        let stamp = df.string(from: Date())
+        var name = "接收_\(stamp)"
+        var dir = exportDir.appendingPathComponent(name, isDirectory: true)
+        var n = 2
+        while FileManager.default.fileExists(atPath: dir.path) {
+            name = "接收_\(stamp)_\(n)"
+            dir = exportDir.appendingPathComponent(name, isDirectory: true)
+            n += 1
+        }
+        return dir
+    }
+
+    private func readFiles(folder: String) -> [String: Data] {
         let fm = FileManager.default
-        guard let e = fm.enumerator(at: exportDir, includingPropertiesForKeys: [.isRegularFileKey]) else { return }
+        let dir = exportDir.appendingPathComponent(folder, isDirectory: true)
+        guard let e = fm.enumerator(at: dir, includingPropertiesForKeys: [.isRegularFileKey]) else { return [:] }
         var out = [String: Data]()
+        let prefix = dir.path.count + 1
         for case let url as URL in e {
             guard let vals = try? url.resourceValues(forKeys: [.isRegularFileKey]), vals.isRegularFile == true else { continue }
-            let rel = String(url.path.dropFirst(exportDir.path.count + 1))
+            let rel = String(url.path.dropFirst(prefix))
             if let d = try? Data(contentsOf: url), !rel.isEmpty { out[rel] = d }
         }
-        if !out.isEmpty { restoredFiles = out }
+        return out
+    }
+
+    private func loadHistory() {
+        guard let d = try? Data(contentsOf: historyURL),
+              let list = try? JSONDecoder().decode([ReceiveRecord].self, from: d) else { return }
+        history = list
+    }
+
+    private func saveHistory() {
+        if let d = try? JSONEncoder().encode(history) { try? d.write(to: historyURL, options: .atomic) }
+    }
+
+    /// 旧版本把接收文件直接写在 Documents 根目录，这里把它们收进一个历史文件夹，统一走历史记录。
+    private func migrateLegacyDocuments() {
+        let fm = FileManager.default
+        let items = (try? fm.contentsOfDirectory(at: exportDir, includingPropertiesForKeys: [.contentModificationDateKey], options: [.skipsHiddenFiles])) ?? []
+        guard !items.isEmpty else { return }
+        let df = DateFormatter()
+        df.locale = Locale(identifier: "en_US_POSIX")
+        df.dateFormat = "yyyy-MM-dd_HH-mm-ss"
+        let dir = exportDir.appendingPathComponent("接收_历史_\(df.string(from: Date()))", isDirectory: true)
+        try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        var latest = Date.distantPast
+        let prefix = dir.path.count + 1
+        for item in items {
+            let dest = dir.appendingPathComponent(item.lastPathComponent)
+            if (try? fm.moveItem(at: item, to: dest)) == nil {
+                // 移动失败保留原位置，不丢文件
+                continue
+            }
+            let mod = (try? dest.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? Date()
+            if mod > latest { latest = mod }
+        }
+        if latest == .distantPast { latest = Date() }
+        var infos: [ReceivedFileInfo] = []
+        if let e = fm.enumerator(at: dir, includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey]) {
+            for case let url as URL in e {
+                guard let vals = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]), vals.isRegularFile == true else { continue }
+                let rel = String(url.path.dropFirst(prefix))
+                infos.append(ReceivedFileInfo(name: rel, size: vals.fileSize ?? 0))
+            }
+        }
+        let rec = ReceiveRecord(id: UUID(), date: latest, folder: dir.lastPathComponent, files: infos.sorted { $0.name < $1.name })
+        history = [rec]
+        saveHistory()
     }
 
     func clear() {

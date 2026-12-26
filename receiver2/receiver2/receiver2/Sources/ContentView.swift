@@ -1,11 +1,13 @@
 import SwiftUI
 import AVFoundation
+import UIKit
 
 struct ContentView: View {
     @ObservedObject var vm: ScannerViewModel
     @AppStorage("qr_key") private var key = "0123456789abcdef0123456789abcdef"
     @AppStorage("qr_iv")  private var iv  = "abcdef9876543210"
     @State private var showSettings = false
+    @State private var openError: String?
 
     var body: some View {
         NavigationStack {
@@ -26,6 +28,9 @@ struct ContentView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .navigationBarTrailing) { Button { showSettings = true } label: { Image(systemName: "gearshape") } } }
             .sheet(isPresented: $showSettings) { SettingsView(key: $key, iv: $iv) }
+            .alert("无法打开「文件」App", isPresented: Binding(get: { openError != nil }, set: { if !$0 { openError = nil } })) {
+                Button("好", role: .cancel) { openError = nil }
+            } message: { Text(openError ?? "") }
         }
     }
 
@@ -81,33 +86,81 @@ struct ContentView: View {
                 .clipShape(RoundedRectangle(cornerRadius: 8))
             }
             if !vm.store.hint.isEmpty { Text(vm.store.hint).font(.caption).foregroundStyle(vm.store.hint.hasPrefix("完成") ? .green : .orange) }
-            // 接收完成即自动写入 Documents/，无需任何按钮；这里只展示文件 App 中的保存路径
-            if !vm.store.restoredFiles.isEmpty {
-                VStack(alignment: .leading, spacing: 6) {
-                    Label("接收完成，已自动保存到「文件」App", systemImage: "checkmark.circle.fill")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(.green)
-                    Text("路径：文件 App → 浏览 → 我的 iPhone → receiver2")
-                        .font(.caption.monospaced())
-                        .foregroundStyle(.secondary)
-                    ForEach(vm.store.restoredFiles.keys.sorted(), id: \.self) { n in
-                        HStack(spacing: 4) {
-                            Image(systemName: "doc").font(.caption)
-                            Text(n).font(.caption.monospaced())
-                            Spacer()
-                            Text(fmtSize(vm.store.restoredFiles[n]?.count ?? 0)).font(.caption).foregroundStyle(.secondary)
-                        }
-                    }
-                }
-                .padding(10)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(Color.green.opacity(0.08))
-                .clipShape(RoundedRectangle(cornerRadius: 10))
-                .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.green.opacity(0.35)))
-            }
+            historySection
             Button(role: .destructive) {
                 vm.store.clear(); vm.seenSeqs.removeAll(); vm.frameCount = 0; vm.fps = 0; vm.elapsed = 0; vm.rateKBs = 0
-            } label: { Label("清空解码缓存（已保存文件保留）", systemImage: "trash").frame(maxWidth: .infinity) }.buttonStyle(.bordered)
+            } label: { Label("清空解码缓存（历史记录与已保存文件保留）", systemImage: "trash").frame(maxWidth: .infinity) }.buttonStyle(.bordered)
+        }
+    }
+
+    /// 历史接收记录表：每条记录对应 Documents/ 下一个文件夹，点击直接跳到「文件」App 里的该文件夹。
+    private var historySection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Label("历史接收记录", systemImage: "clock.arrow.circlepath").font(.headline)
+                Spacer()
+                Text("\(vm.store.history.count) 条").font(.caption).foregroundStyle(.secondary)
+            }
+            if vm.store.history.isEmpty {
+                Text("还没有接收记录").font(.caption).foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, 6)
+            } else {
+                ForEach(vm.store.history) { rec in
+                    Button { openFolder(for: rec) } label: {
+                        HStack(spacing: 10) {
+                            Image(systemName: "folder.fill").font(.title3).foregroundStyle(.blue)
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(rec.folder).font(.subheadline.weight(.semibold)).lineLimit(1)
+                                Text("\(dateText(rec.date)) · \(rec.files.count) 个文件 · \(fmtSize(rec.totalSize))")
+                                    .font(.caption).foregroundStyle(.secondary)
+                                if let first = rec.files.first?.name {
+                                    Text(rec.files.count > 1 ? "\(first) 等 \(rec.files.count) 个文件" : first)
+                                        .font(.caption2.monospaced()).foregroundStyle(.secondary).lineLimit(1)
+                                }
+                            }
+                            Spacer(minLength: 4)
+                            Image(systemName: "chevron.right").font(.caption.weight(.semibold)).foregroundStyle(.tertiary)
+                        }
+                        .padding(10)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Color(.secondarySystemBackground))
+                        .clipShape(RoundedRectangle(cornerRadius: 10))
+                    }
+                    .buttonStyle(.plain)
+                    .contextMenu {
+                        Button(role: .destructive) { vm.store.deleteRecord(rec) } label: { Label("删除记录和文件", systemImage: "trash") }
+                    }
+                }
+                Text("点击任意记录，直接在「文件」App 中打开对应文件夹（长按可删除）")
+                    .font(.caption2).foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private func dateText(_ d: Date) -> String {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "zh_CN")
+        f.dateFormat = "MM-dd HH:mm:ss"
+        return f.string(from: d)
+    }
+
+    private func openFolder(for rec: ReceiveRecord) {
+        let dir = vm.store.folderURL(for: rec)
+        guard FileManager.default.fileExists(atPath: dir.path) else {
+            openError = "文件夹不存在：\(dir.path)"
+            return
+        }
+        let encoded = dir.path.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? dir.path
+        guard let url = URL(string: "shareddocuments://" + encoded) else {
+            openError = "无法生成打开链接"
+            return
+        }
+        UIApplication.shared.open(url, options: [:]) { ok in
+            if !ok {
+                DispatchQueue.main.async {
+                    openError = "请手动打开：文件 App → 我的 iPhone → receiver2 → \(rec.folder)"
+                }
+            }
         }
     }
 
